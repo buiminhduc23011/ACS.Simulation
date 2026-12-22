@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace ACS.Simulator.API.Core.Models;
 
-/// <summary>Map summary from GET api/vda5050/maps</summary>
+/// <summary>Thông tin tóm tắt từ GET /api/maps</summary>
 public class SimMapSummaryDto
 {
     [JsonPropertyName("id")]
@@ -29,7 +29,7 @@ public class SimMapSummaryDto
     public override string ToString() => MapName;
 }
 
-/// <summary>Full map detail from GET api/vda5050/maps/{mapId}</summary>
+/// <summary>Chi tiết bản đồ từ GET /api/maps/{mapId}</summary>
 public class SimMapDetailDto
 {
     [JsonPropertyName("id")]

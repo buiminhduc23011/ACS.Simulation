@@ -1,7 +1,12 @@
+using ACS.Simulator.API.Core.Models;
+
 namespace ACS.Simulator.API.Services;
 
 public class SimulatorConfig
 {
+    // Cấu hình lúc khởi động, độc lập với phần cài đặt lưu từ giao diện.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public CancelOrderOptions CancelOrder { get; set; } = new();
     public string MqttHost { get; set; } = "127.0.0.1";
     public int MqttPort { get; set; } = 1883;
     public string AcsApiBaseUrl { get; set; } = "http://localhost:9050";

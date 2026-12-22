@@ -2,8 +2,20 @@ using System.Text.Json.Serialization;
 
 namespace ACS.Simulator.API.Core.Models;
 
+// Khi hủy, xóa action trên edge, báo FAILED hoặc giữ trạng thái cuối xe đã gửi.
+public enum EdgeActionOnCancel { Clear, Fail, Keep }
+
+/// <summary>Mô phỏng cách xe dừng và báo trạng thái khi ACS hủy order.</summary>
+public sealed class CancelOrderOptions
+{
+    public bool StopAtNextNode { get; set; }
+    public bool KeepOrderId { get; set; }
+    public EdgeActionOnCancel EdgeActions { get; set; } = EdgeActionOnCancel.Clear;
+}
+
 public class AgvConfiguration
 {
+    internal CancelOrderOptions CancelOrder { get; init; } = new();
     public int AgvId { get; set; }
     public string Manufacturer { get; set; } = "stivn";
     public string SerialNumber { get; set; } = string.Empty;
@@ -11,8 +23,8 @@ public class AgvConfiguration
     public string IpAddress { get; set; } = "192.168.1.100";
     public string MacAddress { get; set; } = "00:00:00:00:00:00";
     public PositionInfo InitialPosition { get; set; } = new();
-    public int VehicleShapeId { get; set; } = 1; // Default: CARRIER
-    public int NavigationTechnologyId { get; set; } = 1; // Default: NATURAL
+    public int VehicleShapeId { get; set; } = 1;
+    public int NavigationTechnologyId { get; set; } = 1;
     /// <summary>Xe bám line từ (NavigationTechnologyType.Magnetic trong ACS): báo lastNodeId bằng RFID tag.</summary>
     public bool IsLineGuided => NavigationTechnologyId == MagneticNavTechId;
     public const int MagneticNavTechId = 3;
@@ -49,7 +61,7 @@ public class MovementConfig
     public double Deceleration { get; set; } = 0.8;
     public int MovementUpdateInterval { get; set; } = 100; // ms - cập nhật vị trí
     public int VisualizationPublishInterval { get; set; } = 200; // ms - publish visualization khi di chuyển
-    public double Tolerance { get; set; } = 0.1; // meters
+    public double Tolerance { get; set; } = 0.1; // m
     /// <summary>Alias cũ của MaxSpeed — giữ để code hiện tại (SetSpeed) không vỡ.</summary>
     [JsonIgnore]
     public double Speed { get => MaxSpeed; set => MaxSpeed = value; }
@@ -57,7 +69,7 @@ public class MovementConfig
 
 public class StatePublishConfig
 {
-    // This is the simulator's liveness guarantee while idle or blocked; movement publishes are additional.
+    // Xe vẫn gửi state định kỳ khi đứng yên hoặc bị chặn.
     public int PeriodicInterval { get; set; } = 2000;
 }
 
@@ -75,58 +87,35 @@ public class BatteryConfig
     /// <summary>Phần trăm pin tiêu hao mỗi mét di chuyển (legacy, giữ để tương thích JSON cũ).</summary>
     public double DrainRatePerMeter { get; set; } = 0.05;
 
-    /// <summary>Phần trăm pin tiêu hao mỗi phút khi đang chạy (default: 100/(8*60) ≈ 0.208%/phút).</summary>
-    /// <remarks>
-    /// Giá trị này được suy ra tuyến tính từ <see cref="ContinuousOperatingHours"/>:
-    /// DrainRateDrivingPerMinute = 100 / (ContinuousOperatingHours * 60).
-    /// AGV chạy liên tục bao nhiêu giờ thì hết 100% pin — xả theo thời gian chạy,
-    /// không theo quãng đường như <see cref="DrainRatePerMeter"/> trước đây.
-    /// </remarks>
+    /// <summary>Phần trăm pin tiêu hao mỗi phút chạy, tính từ thời gian hoạt động liên tục.</summary>
     public double DrainRateDrivingPerMinute { get; set; } = 100.0 / (8.0 * 60.0);
 
-    /// <summary>
-    /// Thời gian hoạt động liên tục 100→0% (giờ, cho phép float ví dụ 8).
-    /// AGV đang chạy tụt tuyến tính: mỗi phút mất 100 / (giờ * 60) %.
-    /// </summary>
+    /// <summary>Thời gian chạy từ đầy đến hết pin, tính theo giờ.</summary>
     public double ContinuousOperatingHours
     {
         get => DrainRateDrivingPerMinute <= 0 ? 0 : 100.0 / (DrainRateDrivingPerMinute * 60.0);
         set
         {
-            if (double.IsFinite(value) && value > 0)
-                DrainRateDrivingPerMinute = 100.0 / (value * 60.0);
+            if (double.IsFinite(value) && value > 0) DrainRateDrivingPerMinute = 100.0 / (value * 60.0);
         }
     }
 
     /// <summary>Phần trăm pin tiêu hao mỗi phút khi idle (default: 0.01%/min)</summary>
     public double DrainRateIdlePerMinute { get; set; } = 0.01;
 
-    /// <summary>
-    /// Sàn pin cho mô phỏng xả tự động (default: 18%). Pin không bao giờ tự tụt qua ngưỡng này
-    /// để tránh ACS báo FATAL. User set thủ công (SetBattery / InitialLevel) vẫn xuống thấp hơn
-    /// được — khi đã dưới sàn, pin tiếp tục tụt bình thường.
-    /// </summary>
+    /// <summary>Mức sàn khi tự xả. Người vận hành vẫn có thể đặt mức pin thấp hơn.</summary>
     public double AutoDrainFloor { get; set; } = 18.0;
 
-    /// <summary>Phần trăm pin nạp mỗi phút khi charging (default: 2.0%/min).</summary>
-    /// <remarks>
-    /// Giá trị này được suy ra tuyến tính từ <see cref="FullChargeHours"/>:
-    /// ChargeRatePerMinute = 100 / (FullChargeHours * 60).
-    /// Giữ setter để tương thích fleet.json / API cũ.
-    /// </remarks>
+    /// <summary>Phần trăm pin nạp mỗi phút, giữ tương thích với cấu hình cũ.</summary>
     public double ChargeRatePerMinute { get; set; } = 2.0;
 
-    /// <summary>
-    /// Thời gian sạc đầy từ 0 lên 100% (giờ, cho phép float ví dụ 5.6).
-    /// AGV tính tuyến tính: mỗi phút nạp 100 / (giờ * 60) %.
-    /// </summary>
+    /// <summary>Thời gian sạc từ cạn đến đầy pin, tính theo giờ.</summary>
     public double FullChargeHours
     {
         get => ChargeRatePerMinute <= 0 ? 0 : 100.0 / (ChargeRatePerMinute * 60.0);
         set
         {
-            if (double.IsFinite(value) && value > 0)
-                ChargeRatePerMinute = 100.0 / (value * 60.0);
+            if (double.IsFinite(value) && value > 0) ChargeRatePerMinute = 100.0 / (value * 60.0);
         }
     }
 
@@ -139,28 +128,11 @@ public class BatteryConfig
     /// <summary>Bật/tắt mô phỏng pin (default: true)</summary>
     public bool Enabled { get; set; } = true;
 
-    /// <summary>
-    /// Nạp pin cho AGV đứng im mà <b>không</b> cần lệnh sạc nào (default: <c>false</c>).
-    /// </summary>
-    /// <remarks>
-    /// W10. Đây là scaffold cố ý từ thời chưa có cơ chế sạc thật, và nó che đúng lớp lỗi mà bản
-    /// audit này tìm ra: một AGV pin yếu đứng im tự vượt lại ngưỡng sau khoảng một phút, nên tình
-    /// trạng đóng băng vì pin <b>không bao giờ tái hiện được trong mô phỏng</b>. Mặc định tắt kể từ
-    /// khi ACS biết phát <c>startCharging</c>. Chỉ bật cho kịch bản chạy dài không quan tâm pin.
-    /// </remarks>
+    /// <summary>Cho phép tự nạp khi xe đứng yên dù chưa nhận lệnh sạc.</summary>
     public bool IdleTrickleChargeEnabled { get; set; } = false;
 
     /// <summary>Tốc độ nạp của <see cref="IdleTrickleChargeEnabled"/> (%/phút, default: 1.2).</summary>
     public double IdleTrickleChargeRatePerMinute { get; set; } = 1.2;
-
-    /// <summary>
-    /// Từ chối order điều hướng khi xe đang sạc (default: <c>true</c>).
-    /// </summary>
-    /// <remarks>
-    /// W10 hậu quả 3 — <b>không</b> tự mất khi tắt nạp-khi-đứng-im. Xe ảo trước đây sẵn sàng vừa
-    /// chạy vừa báo <c>charging=true</c> và không tụt pin, nên lỗi "ACS quên gửi <c>stopCharging</c>
-    /// trước khi điều xe đi" bị che hoàn toàn.
-    /// </remarks>
 }
 
 public class AgvSimulatorSettings

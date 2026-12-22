@@ -3,59 +3,34 @@ using Microsoft.Extensions.Logging;
 
 namespace ACS.Simulator.API.Core.Services;
 
-/// <summary>
-/// VirtualAgv — Manual control: joystick position updates, map graph management,
-/// movement block resolver, and public command APIs.
-/// </summary>
+/// <summary>Điều khiển xe thủ công và xác định node theo bản đồ đang dùng.</summary>
 public partial class VirtualAgv
 {
-    // ── Map Graph Management ─────────────────────────────────────────────
-
-    /// <inheritdoc/>
     public void SetMapGraph(SimMapGraph? graph)
     {
         _mapGraph = graph;
-        if (graph != null && !string.IsNullOrEmpty(graph.MapId))
-        {
-            _mapGraphs[graph.MapId] = graph;
-        }
-        TryPopulateLastNodeIdFromCurrentPose();
-        _logger.LogInformation("AGV {SerialNumber} map graph updated: {NodeCount} nodes, {EdgeCount} edges (MapId={MapId})",
-            _config.SerialNumber,
-            graph?.Nodes.Count ?? 0,
-            graph?.Adjacency.Values.Sum(e => e.Count) ?? 0,
-            graph?.MapId ?? "null");
+        if (graph != null && !string.IsNullOrEmpty(graph.MapId)) AddMapGraph(graph);
+        else TryPopulateLastNodeIdFromCurrentPose();
     }
 
-    /// <summary>Add or replace a map graph for a specific map. Supports multi-map operation.</summary>
     public void AddMapGraph(SimMapGraph graph)
     {
         if (graph == null || string.IsNullOrEmpty(graph.MapId)) return;
         _mapGraphs[graph.MapId] = graph;
-        // Also set as primary if no primary graph yet
         _mapGraph ??= graph;
         TryPopulateLastNodeIdFromCurrentPose();
-        _logger.LogInformation("AGV {SerialNumber} added map graph for MapId={MapId} ({NodeCount} nodes)",
-            _config.SerialNumber, graph.MapId, graph.Nodes.Count);
     }
 
     private void TryPopulateLastNodeIdFromCurrentPose()
     {
-        if (!string.IsNullOrWhiteSpace(_currentState.LastNodeId))
-        {
-            return;
-        }
-
+        if (!string.IsNullOrWhiteSpace(_currentState.LastNodeId)) return;
         _currentState.LastNodeId = ResolveNearestNodeIdOnCurrentMap() ?? string.Empty;
     }
 
     private string? ResolveNearestNodeIdOnCurrentMap()
     {
         var graph = ResolveCurrentMapGraph();
-        if (graph == null || graph.Nodes.Count == 0)
-        {
-            return null;
-        }
+        if (graph == null || graph.Nodes.Count == 0) return null;
 
         string? nearestNodeId = null;
         var bestDistanceSquared = double.MaxValue;
@@ -77,32 +52,22 @@ public partial class VirtualAgv
     /// <summary>Đổi nodeId map sang giá trị xe báo ra ngoài; xe line từ báo RFID tag, thiếu tag → mất vị trí + lỗi.</summary>
     private string? ToReportedNodeId(string? nodeId, SimMapGraph? graph = null)
     {
-        if (!_config.IsLineGuided || string.IsNullOrWhiteSpace(nodeId))
-        {
-            return nodeId;
-        }
+        if (!_config.IsLineGuided || string.IsNullOrWhiteSpace(nodeId)) return nodeId;
         graph ??= ResolveCurrentMapGraph();
         var tag = graph is not null && graph.Nodes.TryGetValue(nodeId, out var node)
             ? node.RfidTag
             : null;
-        if (!string.IsNullOrWhiteSpace(tag))
-        {
-            return tag;
-        }
+        if (!string.IsNullOrWhiteSpace(tag)) return tag;
         RaiseMissingTagError(nodeId);
         return null;
     }
 
     private void RaiseMissingTagError(string nodeId)
     {
-        _logger.LogWarning(
-            "AGV {SerialNumber} cannot report node {NodeId}: no RFID tag configured on map {MapId}",
-            _config.SerialNumber, nodeId, _currentMapId);
         var errors = _currentState?.Errors;
-        if (errors == null || errors.Any(e => e.ErrorType == MissingTagErrorType))
-        {
-            return;
-        }
+        if (errors == null || errors.Any(e => e.ErrorType == MissingTagErrorType)) return;
+        _logger.LogWarning("{Serial} cannot report node {NodeId} on map {MapId} because its RFID tag is missing",
+            _config.SerialNumber, nodeId, _currentMapId);
         errors.Add(new VdaError
         {
             ErrorType = MissingTagErrorType,
@@ -115,11 +80,7 @@ public partial class VirtualAgv
 
     private SimMapGraph? ResolveCurrentMapGraph()
     {
-        if (!string.IsNullOrWhiteSpace(_currentMapId) &&
-            _mapGraphs.TryGetValue(_currentMapId, out var currentGraph))
-        {
-            return currentGraph;
-        }
+        if (!string.IsNullOrWhiteSpace(_currentMapId) && _mapGraphs.TryGetValue(_currentMapId, out var currentGraph)) return currentGraph;
 
         if (_mapGraph != null &&
             (string.IsNullOrWhiteSpace(_mapGraph.MapId) ||
@@ -132,14 +93,12 @@ public partial class VirtualAgv
         return null;
     }
 
-    /// <summary>Set movement safety resolver to block motion when another AGV is too close/in front.</summary>
+    /// <summary>Xác định xe cản đường để giữ khoảng cách khi di chuyển.</summary>
     public void SetMovementBlockResolver(
         Func<string, double, double, double, double, double, bool, string, string?> resolver)
     {
         _movementBlockResolver = resolver;
     }
-
-    // ── Public Command APIs ──────────────────────────────────────────────
 
     public void SetSpeed(double speed)         => _commandChannel.Writer.TryWrite(new SetSpeedCmd(speed));
 
@@ -209,9 +168,7 @@ public partial class VirtualAgv
     {
         var normalized = NormalizeOperatingMode(mode);
 
-        // Cùng mode — no-op idempotent.
-        if (string.Equals(_currentState.OperatingMode, normalized, StringComparison.OrdinalIgnoreCase))
-            return true;
+        if (string.Equals(_currentState.OperatingMode, normalized, StringComparison.OrdinalIgnoreCase)) return true;
 
         // AGV stop: loop không chạy — ghi trực tiếp để preset mode cho lần start sau.
         if (!_isRunning)
@@ -222,12 +179,10 @@ public partial class VirtualAgv
 
         // Takeover khỏi AUTOMATIC: hủy action đang chạy để event loop thoát block
         // và xử lý lệnh mode ngay, thay vì xếp hàng sau held action.
-        if (!string.Equals(normalized, "AUTOMATIC", StringComparison.OrdinalIgnoreCase))
-            _actionCts?.Cancel();
+        if (!string.Equals(normalized, "AUTOMATIC", StringComparison.OrdinalIgnoreCase)) _actionCts?.Cancel();
 
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_commandChannel.Writer.TryWrite(new SetOperatingModeCmd(mode, completion)))
-            return false;
+        if (!_commandChannel.Writer.TryWrite(new SetOperatingModeCmd(mode, completion))) return false;
 
         // Loop có thể kẹt trong action dài — giới hạn chờ thay vì treo caller.
         try { return await completion.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
@@ -256,9 +211,6 @@ public partial class VirtualAgv
     {
         var clamped = double.IsFinite(delaySeconds) ? Math.Clamp(delaySeconds, 0, MaxOrderEchoDelaySeconds) : 0;
         _orderEchoDelaySeconds = clamped;
-        _logger.LogInformation(
-            "AGV {SerialNumber} order echo delay set to {Delay:F1}s",
-            _config.SerialNumber, clamped);
     }
 
     /// <inheritdoc/>
@@ -270,7 +222,7 @@ public partial class VirtualAgv
         }
     }
 
-    /// <summary>Record a raw ACS MQTT payload for the control-page debug panel.</summary>
+    /// <summary>Giữ bản tin MQTT gốc để xem trên màn hình điều khiển.</summary>
     private void RecordInboundMqttMessage(
         string topicType,
         string topic,
@@ -280,7 +232,7 @@ public partial class VirtualAgv
     {
         var entry = new InboundMqttMessage
         {
-            Timestamp = DateTime.UtcNow,
+            Timestamp = _timeProvider.GetUtcNow().UtcDateTime,
             TopicType = topicType,
             Topic = topic,
             Payload = payload,
@@ -312,23 +264,19 @@ public partial class VirtualAgv
         catch (TimeoutException) { return -1; }
     }
 
-    // ── Manual Position (Joystick) Control ───────────────────────────────
-
-    /// <summary>Thread-safe: enqueues SetPositionCmd to event loop.</summary>
     public void SetPosition(double x, double y, double theta, string mapId)
     {
-        // Update lastManualPositionUpdate BEFORE enqueueing so watchdog sees fresh timestamp
-        _lastManualPositionUpdate = DateTime.UtcNow;
+        // Cập nhật trước khi xếp lệnh để timer không dừng xe giữa lúc kéo.
+        _lastManualPositionUpdate = _timeProvider.GetUtcNow().UtcDateTime;
         _commandChannel.Writer.TryWrite(new SetPositionCmd(x, y, theta, ResolveInboundMapId(mapId)));
     }
 
-    /// <summary>Internal: called inside event loop — no race condition.</summary>
     private void SetPositionInternal(double x, double y, double theta, string mapId)
     {
         var previousX = _currentX;
         var previousY = _currentY;
         var previousTheta = _currentTheta;
-        var now = DateTime.UtcNow;
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
         _currentSpeed = 0.0;
 
         ApplyPositionInternal(x, y, theta, mapId);
@@ -336,8 +284,6 @@ public partial class VirtualAgv
         UpdateManualVelocity(previousX, previousY, previousTheta, now);
         _lastManualPositionUpdate = now;
         StartManualPositionPublishing();
-        _logger.LogInformation("AGV {SerialNumber} position set to ({X:F2}, {Y:F2}) on {MapId}",
-            _config.SerialNumber, x, y, mapId);
     }
 
     private void ApplyInitializedPositionInternal(
@@ -347,7 +293,7 @@ public partial class VirtualAgv
         string mapId,
         string? lastNodeId)
     {
-        ClearNavigationForPositionInitialization();
+        ClearNavigation();
         ApplyPositionInternal(x, y, theta, mapId);
         _targetX = x;
         _targetY = y;
@@ -356,29 +302,11 @@ public partial class VirtualAgv
             : lastNodeId.Trim();
         _currentState.LastNodeSequenceId = 0;
         _currentState.DistanceSinceLastNode = 0;
-        _currentState.AgvPosition!.PositionInitialized = true;
-        _currentState.AgvPosition.LocalizationScore = 1.0;
-        ZeroStoppedVelocities();
+        RestorePosition();
         _lastManualPoseAt = DateTime.MinValue;
         _lastManualPositionUpdate = DateTime.MinValue;
-        _logger.LogInformation(
-            "AGV {SerialNumber} initialized position to ({X:F2}, {Y:F2}) on {MapId} at node {LastNodeId}",
-            _config.SerialNumber,
-            x,
-            y,
-            mapId,
-            _currentState.LastNodeId);
-    }
-
-    private void ClearNavigationForPositionInitialization()
-    {
-        _currentOrder = null;
-        _currentNodeIndex = -1;
-        StopActiveMovementForCompatibilityUpdate();
-        _prevNodeId = string.Empty;
-        _currentState.NodeStates.Clear();
-        _currentState.EdgeStates.Clear();
-        _currentState.NewBaseRequest = false;
+        _logger.LogInformation("{Serial} initialized position on map {MapId} at node {NodeId}",
+            _config.SerialNumber, mapId, _currentState.LastNodeId);
     }
 
     private void ApplyPositionInternal(double x, double y, double theta, string mapId)
@@ -403,10 +331,7 @@ public partial class VirtualAgv
 
     private string ResolveInboundMapId(string? mapId)
     {
-        if (string.IsNullOrWhiteSpace(mapId))
-        {
-            return mapId ?? string.Empty;
-        }
+        if (string.IsNullOrWhiteSpace(mapId)) return mapId ?? string.Empty;
 
         var trimmed = mapId.Trim();
         return _mapIdMappings.TryGetValue(trimmed, out var mapped) && !string.IsNullOrWhiteSpace(mapped)
@@ -414,22 +339,16 @@ public partial class VirtualAgv
             : trimmed;
     }
 
-    /// <summary>
-    /// Start visualization timer for manual position control (joystick).
-    /// Auto-stops after ManualPositionTimeout of inactivity.
-    /// </summary>
+    // Khi ngừng kéo, timer chỉ xếp lệnh dừng để vòng lặp của xe tự xử lý.
     private void StartManualPositionPublishing()
     {
-        if (_manualPositionTimer != null)
-            return;
+        if (_manualPositionTimer != null) return;
         StartVisualizationTimer();
-        // Watchdog enqueues ManualPositionStopCmd rather than mutating state directly
         _manualPositionTimer = new Timer(_ =>
         {
-            if ((DateTime.UtcNow - _lastManualPositionUpdate) > ManualPositionTimeout)
-                _commandChannel.Writer.TryWrite(ManualPositionStopCmd.Instance);
+            var idle = _timeProvider.GetUtcNow().UtcDateTime - _lastManualPositionUpdate;
+            if (idle > ManualPositionTimeout) _commandChannel.Writer.TryWrite(ManualPositionStopCmd.Instance);
         }, null, ManualPositionTimeout, TimeSpan.FromMilliseconds(200));
-        _logger.LogDebug("AGV {SerialNumber} started manual position publishing", _config.SerialNumber);
     }
 
     private void UpdateManualVelocity(double previousX, double previousY, double previousTheta, DateTime now)

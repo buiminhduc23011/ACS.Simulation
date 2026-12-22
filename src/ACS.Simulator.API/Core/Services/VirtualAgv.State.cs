@@ -6,9 +6,7 @@ using System.Text.Json;
 
 namespace ACS.Simulator.API.Core.Services;
 
-/// <summary>
-/// VirtualAgv — State management: publish state and visualization to MQTT, battery warning, sync order states.
-/// </summary>
+/// <summary>Đồng bộ trạng thái xe và gửi bản tin VDA qua MQTT.</summary>
 public partial class VirtualAgv
 {
     private void SyncOrderStates()
@@ -31,20 +29,14 @@ public partial class VirtualAgv
             }
         }
         _currentState.EdgeStates.Clear();
-        if (_isMoving && _currentNodeIndex > 0 && _currentNodeIndex < _currentOrder.Nodes.Count)
+        if (_isMoving && GetCurrentEdge() is { } orderEdge)
         {
-            var targetNode = _currentOrder.Nodes[_currentNodeIndex];
-            var prevNode = _currentOrder.Nodes[_currentNodeIndex - 1];
-            var orderEdge = FindOrderEdge(prevNode, targetNode);
-            if (orderEdge != null)
+            _currentState.EdgeStates.Add(new EdgeState
             {
-                _currentState.EdgeStates.Add(new EdgeState
-                {
-                    EdId = orderEdge.EdgeId,
-                    SequenceId = orderEdge.SequenceId,
-                    Released = targetNode.Released
-                });
-            }
+                EdId = orderEdge.EdgeId,
+                SequenceId = orderEdge.SequenceId,
+                Released = _currentOrder.Nodes[_currentNodeIndex].Released
+            });
         }
         if (_currentOrder.Edges.Count > 0 && _currentNodeIndex < _currentOrder.Nodes.Count)
         {
@@ -82,10 +74,7 @@ public partial class VirtualAgv
     private DateTime _lastStatePublishAt = DateTime.MinValue;
     private string _lastStatePublishKey = string.Empty;
 
-    /// <summary>
-    /// Snapshot các trường quyết định trạng thái ACS hiển thị/ghi lịch sử.
-    /// Hai bản tin liên tiếp cùng key trong &lt;750ms là trùng lặp trong cùng tick.
-    /// </summary>
+    // Giữ các thay đổi action ngay cả khi xe chưa đổi vị trí sau khi nhận cancel.
     private string BuildStatePublishKey()
         => string.Concat(
             _currentState.Driving ? "D" : "d",
@@ -94,37 +83,24 @@ public partial class VirtualAgv
             "|", _currentState.OrderId ?? "",
             "#", _currentState.OrderUpdateId,
             "@", _currentState.LastNodeId ?? "",
-            ":", _currentState.LastNodeSequenceId);
+            ":", _currentState.LastNodeSequenceId,
+            "|", _currentState.NewBaseRequest,
+            "|", string.Join(",", _currentState.ActionStates.Select(a => $"{a.ActionId}:{a.ActionStatus}")));
 
     private async Task PublishStateAsync(bool immediate)
     {
-        // Command còn trong channel sau khi disconnect (stop) — bỏ qua, tránh log lỗi rác.
         if (!_mqttClient.IsConnected) return;
 
-        // Gộp publish immediate trùng lặp trong cùng tick (arrival false + wait false,
-        // merge + departure...): cùng snapshot trạng thái trong <750ms thì bản tin
-        // sau là dư — bỏ để ACS không ghi 2 dòng lịch sử cùng timestamp.
-        // Periodic (immediate=false) là heartbeat VDA5050, không bao giờ bỏ.
-        if (immediate)
-        {
-            var key = BuildStatePublishKey();
-            var nowCoalesce = DateTime.UtcNow;
-            if (key == _lastStatePublishKey &&
-                (nowCoalesce - _lastStatePublishAt) < TimeSpan.FromMilliseconds(750))
-            {
-                _logger.LogDebug("AGV {SerialNumber} skipped duplicate immediate state publish ({Key})",
-                    _config.SerialNumber, key);
-                return;
-            }
-        }
+        // Chỉ gộp các bản tin tức thời trùng trạng thái, giữ nguyên nhịp gửi định kỳ.
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        if (immediate && now - _lastStatePublishAt < TimeSpan.FromMilliseconds(750) && BuildStatePublishKey() == _lastStatePublishKey)
+            return;
 
         try
         {
             SyncOrderStates();
-            // Battery simulation (fake idle charging when not driving + explicit charging) on periodic ticks
             if (!immediate && _batteryConfig.Enabled)
             {
-                var now = DateTime.UtcNow;
                 double elapsedMinutes = (now - _lastIdleDrainTime).TotalMinutes;
                 _lastIdleDrainTime = now;
 
@@ -137,34 +113,25 @@ public partial class VirtualAgv
                     {
                         _isCharging = false;
                         _currentState.BatteryState.Charging = false;
-                        _logger.LogInformation("AGV {SerialNumber} stopped charging at full battery", _config.SerialNumber);
+                        _logger.LogInformation("{Serial} stopped charging at full battery", _config.SerialNumber);
                     }
-                    _logger.LogDebug("AGV {SerialNumber} charging: {Level:F1}%", _config.SerialNumber, _batteryLevel);
                 }
                 else if (!_isMoving && _batteryConfig.IdleTrickleChargeEnabled)
                 {
-                    // W10: off by default. A standing AGV recovering battery without any charge
-                    // command is what kept the charge-freeze defect invisible in simulation.
                     _batteryLevel = Math.Min(
                         100.0,
                         _batteryLevel + _batteryConfig.IdleTrickleChargeRatePerMinute * elapsedMinutes);
                     _currentState.BatteryState.BatteryCharge = _batteryLevel;
                     _currentState.BatteryState.Reach = CalculateReach(_batteryLevel);
-                    _logger.LogDebug(
-                        "AGV {SerialNumber} idle trickle charging ({Rate:F2}%/min): {Level:F1}%",
-                        _config.SerialNumber, _batteryConfig.IdleTrickleChargeRatePerMinute, _batteryLevel);
                 }
 
                 await CheckBatteryWarningAsync();
             }
 
-            if (string.IsNullOrWhiteSpace(_currentState.LastNodeId))
-            {
-                TryPopulateLastNodeIdFromCurrentPose();
-            }
+            if (string.IsNullOrWhiteSpace(_currentState.LastNodeId)) TryPopulateLastNodeIdFromCurrentPose();
 
             _currentState.HeaderId = GetNextHeaderId();
-            _currentState.Timestamp = DateTime.UtcNow.ToString("o");
+            _currentState.Timestamp = now.ToString("o");
 
             var json = JsonSerializer.Serialize(_currentState);
             var message = new MqttApplicationMessageBuilder()
@@ -175,36 +142,16 @@ public partial class VirtualAgv
 
             await _mqttClient.PublishAsync(message);
 
-            _lastStatePublishAt = DateTime.UtcNow;
+            _lastStatePublishAt = _timeProvider.GetUtcNow().UtcDateTime;
             _lastStatePublishKey = BuildStatePublishKey();
-
-            if (immediate)
-            {
-                _logger.LogInformation("AGV {SerialNumber} published state (immediate) - Driving: {Driving}, Position: ({X:F2}, {Y:F2}), MapId: '{MapId}', Actions: {ActionCount}, Loads: {LoadCount}",
-                    _config.SerialNumber,
-                    _currentState.Driving,
-                    _currentX,
-                    _currentY,
-                    _currentState.AgvPosition?.MapId ?? "",
-                    _currentState.ActionStates.Count,
-                    _currentState.Loads.Count);
-            }
-            else
-            {
-                _logger.LogInformation("AGV {SerialNumber} published state (periodic) - Position: ({X:F2}, {Y:F2}), MapId: '{MapId}', Battery: {Battery:F1}%",
-                    _config.SerialNumber, _currentX, _currentY, _currentState.AgvPosition?.MapId ?? "", _batteryLevel);
-            }
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to publish state for AGV {SerialNumber}", _config.SerialNumber);
+            _logger.LogError(ex, "Failed to publish state for {Serial}", _config.SerialNumber);
         }
     }
 
-    /// <summary>
-    /// Clear linear/angular velocity on both VDA state and visualization after a stop.
-    /// Prevents ACS proximity prediction from treating a paused AGV as still advancing.
-    /// </summary>
+    // Xóa vận tốc trên cả hai bản tin để ACS không dự báo xe đang chạy sau khi dừng.
     private void ZeroStoppedVelocities()
     {
         _currentState.Velocity ??= new Velocity();
@@ -445,7 +392,7 @@ public partial class VirtualAgv
         try
         {
             _currentVisualization.HeaderId = GetNextHeaderId();
-            _currentVisualization.Timestamp = DateTime.UtcNow;
+            _currentVisualization.Timestamp = _timeProvider.GetUtcNow().UtcDateTime;
 
             var json = JsonSerializer.Serialize(_currentVisualization);
             var message = new MqttApplicationMessageBuilder()
@@ -455,17 +402,10 @@ public partial class VirtualAgv
                 .Build();
 
             await _mqttClient.PublishAsync(message);
-
-            _logger.LogDebug("AGV {SerialNumber} published visualization - Position: ({X:F2}, {Y:F2}), Velocity: ({Vx:F2}, {Vy:F2})",
-                _config.SerialNumber,
-                _currentVisualization.AgvPosition?.X ?? 0,
-                _currentVisualization.AgvPosition?.Y ?? 0,
-                _currentVisualization.Velocity?.Vx ?? 0,
-                _currentVisualization.Velocity?.Vy ?? 0);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to publish visualization for AGV {SerialNumber}", _config.SerialNumber);
+            _logger.LogError(ex, "Failed to publish visualization for {Serial}", _config.SerialNumber);
         }
     }
 
@@ -487,7 +427,7 @@ public partial class VirtualAgv
                     ErrorLevel = "WARNING",
                     ErrorDescription = $"Battery level critical: {_batteryLevel:F1}%"
                 });
-                _logger.LogWarning("AGV {SerialNumber} BATTERY CRITICAL: {Level:F1}%", _config.SerialNumber, _batteryLevel);
+                _logger.LogWarning("{Serial} has low battery at {Level:F1}%", _config.SerialNumber, _batteryLevel);
             }
         }
         else if (!shouldWarn && _batteryWarningActive)

@@ -6,9 +6,7 @@ using System.Collections.Concurrent;
 
 namespace ACS.Simulator.API.Services;
 
-/// <summary>
-/// Core singleton service — manages the fleet of VirtualAgv instances.
-/// </summary>
+/// <summary>Quản lý danh sách xe mô phỏng và cấu hình từng xe.</summary>
 public class SimulatorService
 {
     private double MinSeparationMeters => _config.MinSeparationMeters;
@@ -17,15 +15,16 @@ public class SimulatorService
     private double RotateFrontConeHalfAngleRad => _config.RotateFrontConeHalfAngleDeg * Math.PI / 180.0;
 
     private readonly ILogger<SimulatorService> _logger;
+    private readonly ILogger<VirtualAgv> _vehicleLogger;
+    private readonly TimeProvider _timeProvider;
     private readonly SimulatorConfig _config;
     private readonly FleetPersistenceService _persistence;
-    // ConcurrentDictionary — safe for concurrent reads (FindBlockingAgv) without locking
     private readonly ConcurrentDictionary<string, IVirtualAgv> _fleet = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, AgvMeta> _meta = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _mapGraphLock = new();
     private readonly Dictionary<string, SimMapGraph> _knownMapGraphs = new(StringComparer.OrdinalIgnoreCase);
     private SimMapGraph? _primaryMapGraph;
-    // _lock guards only write operations (Create/Update/Delete) atomically
+    // Chỉ khóa khi thay đổi danh sách xe.
     private readonly SemaphoreSlim _lock = new(1, 1);
     private System.Threading.Timer? _saveDebounceTimer;
     private static readonly TimeSpan SaveDebounceDelay = TimeSpan.FromMilliseconds(1500);
@@ -34,8 +33,14 @@ public class SimulatorService
     public event Action<FleetEventDto>? FleetEvent;
 
     public SimulatorService(ILogger<SimulatorService> logger, SimulatorConfig config, FleetPersistenceService persistence)
+        : this(logger, config, persistence, Microsoft.Extensions.Logging.Abstractions.NullLogger<VirtualAgv>.Instance) { }
+
+    public SimulatorService(ILogger<SimulatorService> logger, SimulatorConfig config, FleetPersistenceService persistence,
+        ILogger<VirtualAgv> vehicleLogger, TimeProvider? timeProvider = null)
     {
         _logger = logger;
+        _vehicleLogger = vehicleLogger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _config = config;
         _persistence = persistence;
     }
@@ -74,77 +79,12 @@ public class SimulatorService
         try
         {
             var id = req.SerialNumber;
-            if (_fleet.ContainsKey(id))
-                return null;
+            if (_fleet.ContainsKey(id)) return null;
 
-            var agvConfig = new AgvConfiguration
-            {
-                SerialNumber = req.SerialNumber,
-                Manufacturer = req.Manufacturer,
-                IpAddress = req.IpAddress ?? "192.168.1.100",
-                MacAddress = req.MacAddress ?? GenerateMac(req.SerialNumber),
-                VehicleShapeId = req.VehicleShapeId,
-                NavigationTechnologyId = req.NavigationTechnologyId,
-                MapMappings = NormalizeMapMappings(req.MapMappings),
-                InitialPosition = new PositionInfo
-                {
-                    X = req.PosX,
-                    Y = req.PosY,
-                    Theta = req.PosTheta,
-                    MapId = req.MapId
-                }
-            };
-
-            var mqttConfig = new MqttBrokerConfig
-            {
-                Address = _config.MqttHost,
-                Port = _config.MqttPort
-            };
-
-            using var logFactory = LoggerFactory.Create(b => b.AddConsole());
-            var agvLogger = logFactory.CreateLogger<VirtualAgv>();
-            var agv = new VirtualAgv(
-                agvConfig,
-                mqttConfig,
-                new MovementConfig(),
-                new StatePublishConfig(),
-                new ActionsConfig(),
-                agvLogger);
-            agv.SetMovementBlockResolver(FindBlockingAgv);
-            ApplyKnownMapGraphs(agv);
-
-            _fleet[id] = agv;
-            var motion = agv.GetMotionConfig();
-            var actions = agv.GetActionsConfig();
-            _meta[id] = new AgvMeta
-            {
-                Id = id,
-                Manufacturer = req.Manufacturer,
-                Speed = motion.MaxSpeed,
-                MaxSpeed = motion.MaxSpeed,
-                Acceleration = motion.Acceleration,
-                Deceleration = motion.Deceleration,
-                LiftDurationMs = actions.LiftDurationMs,
-                LowerDurationMs = actions.LowerDurationMs,
-                GenericActionDurationMs = actions.GenericActionDurationMs,
-                LoadStateDelayMs = actions.LoadStateDelayMs,
-                FullChargeHours = agv.GetFullChargeHours(),
-                ContinuousOperatingHours = agv.GetContinuousOperatingHours(),
-                VehicleShapeId = req.VehicleShapeId,
-                NavigationTechnologyId = req.NavigationTechnologyId,
-                MapMappings = agvConfig.MapMappings
-                    .Select(mapping => new AgvMapMapping
-                    {
-                        SourceMapId = mapping.SourceMapId,
-                        TargetMapId = mapping.TargetMapId
-                    })
-                    .ToList()
-            };
-
-            _logger.LogInformation("AGV created: {SerialNumber}", id);
+            var agv = AddVehicle(req);
             EmitEvent(id, "Created", $"AGV {id} added to fleet");
 
-            _ = SaveFleetAsync(); // fire-and-forget persist
+            _ = SaveFleetAsync();
 
             return BuildSummary(id, agv);
         }
@@ -159,103 +99,100 @@ public class SimulatorService
             if (!_fleet.TryGetValue(id, out var oldAgv)) return null;
             _meta.TryGetValue(id, out var oldMeta);
 
-            // Stop and dispose the old AGV
             await oldAgv.StopAsync();
             oldAgv.Dispose();
             _fleet.TryRemove(id, out _);
             _meta.TryRemove(id, out _);
 
-            // Create new AGV with updated config
             var newId = req.SerialNumber;
-            var agvConfig = new AgvConfiguration
-            {
-                SerialNumber = req.SerialNumber,
-                Manufacturer = req.Manufacturer,
-                IpAddress = req.IpAddress ?? "192.168.1.100",
-                MacAddress = req.MacAddress ?? GenerateMac(req.SerialNumber),
-                VehicleShapeId = req.VehicleShapeId,
-                NavigationTechnologyId = req.NavigationTechnologyId,
-                MapMappings = NormalizeMapMappings(req.MapMappings),
-                InitialPosition = new PositionInfo
-                {
-                    X = req.PosX,
-                    Y = req.PosY,
-                    Theta = req.PosTheta,
-                    MapId = req.MapId
-                }
-            };
-
-            var mqttConfig = new MqttBrokerConfig
-            {
-                Address = _config.MqttHost,
-                Port = _config.MqttPort
-            };
-
-            using var logFactory = LoggerFactory.Create(b => b.AddConsole());
-            var agvLogger = logFactory.CreateLogger<VirtualAgv>();
-            var movementConfig = new MovementConfig
-            {
-                MaxSpeed = oldMeta?.MaxSpeed ?? 1.5,
-                Acceleration = oldMeta?.Acceleration ?? 0.8,
-                Deceleration = oldMeta?.Deceleration ?? 0.8,
-            };
-            var actionsConfig = new ActionsConfig
-            {
-                LiftDurationMs = oldMeta?.LiftDurationMs ?? 2000,
-                LowerDurationMs = oldMeta?.LowerDurationMs ?? 2000,
-                GenericActionDurationMs = oldMeta?.GenericActionDurationMs ?? 3500,
-                LoadStateDelayMs = oldMeta?.LoadStateDelayMs ?? 250,
-            };
-            var batteryConfig = new BatteryConfig();
-            if (oldMeta?.FullChargeHours > 0)
-                batteryConfig.FullChargeHours = oldMeta.FullChargeHours;
-            if (oldMeta?.ContinuousOperatingHours > 0)
-                batteryConfig.ContinuousOperatingHours = oldMeta.ContinuousOperatingHours;
-            var newAgv = new VirtualAgv(
-                agvConfig,
-                mqttConfig,
-                movementConfig,
-                new StatePublishConfig(),
-                actionsConfig,
-                agvLogger,
-                batteryConfig);
-            newAgv.SetMovementBlockResolver(FindBlockingAgv);
-            ApplyKnownMapGraphs(newAgv);
-
-            _fleet[newId] = newAgv;
-            _meta[newId] = new AgvMeta
-            {
-                Id = newId,
-                Manufacturer = req.Manufacturer,
-                Speed = movementConfig.MaxSpeed,
-                MaxSpeed = movementConfig.MaxSpeed,
-                Acceleration = movementConfig.Acceleration,
-                Deceleration = movementConfig.Deceleration,
-                LiftDurationMs = actionsConfig.LiftDurationMs,
-                LowerDurationMs = actionsConfig.LowerDurationMs,
-                GenericActionDurationMs = actionsConfig.GenericActionDurationMs,
-                LoadStateDelayMs = actionsConfig.LoadStateDelayMs,
-                FullChargeHours = batteryConfig.FullChargeHours,
-                ContinuousOperatingHours = batteryConfig.ContinuousOperatingHours,
-                VehicleShapeId = req.VehicleShapeId,
-                NavigationTechnologyId = req.NavigationTechnologyId,
-                MapMappings = agvConfig.MapMappings
-                    .Select(mapping => new AgvMapMapping
-                    {
-                        SourceMapId = mapping.SourceMapId,
-                        TargetMapId = mapping.TargetMapId
-                    })
-                    .ToList()
-            };
-
-            _logger.LogInformation("AGV updated: {OldId} -> {NewId}", id, newId);
+            var newAgv = AddVehicle(new CreateAgvRequest(
+                req.SerialNumber, req.Manufacturer, req.IpAddress, req.MacAddress, req.PosX, req.PosY, req.PosTheta,
+                req.MapId, req.VehicleShapeId, req.NavigationTechnologyId, req.MapMappings), oldMeta);
             EmitEvent(newId, "Updated", $"AGV {newId} updated");
 
-            _ = SaveFleetAsync(); // fire-and-forget persist
+            _ = SaveFleetAsync();
 
             return BuildSummary(newId, newAgv);
         }
         finally { _lock.Release(); }
+    }
+
+    // Tạo, sửa và khôi phục xe đều dùng cùng cấu hình broker và hành vi hủy lệnh.
+    private VirtualAgv AddVehicle(CreateAgvRequest req, AgvMeta? oldMeta = null)
+    {
+        var id = req.SerialNumber;
+        var agvConfig = new AgvConfiguration
+        {
+            CancelOrder = _config.CancelOrder,
+            SerialNumber = req.SerialNumber,
+            Manufacturer = req.Manufacturer,
+            IpAddress = req.IpAddress ?? "192.168.1.100",
+            MacAddress = req.MacAddress ?? GenerateMac(req.SerialNumber),
+            VehicleShapeId = req.VehicleShapeId,
+            NavigationTechnologyId = req.NavigationTechnologyId,
+            MapMappings = NormalizeMapMappings(req.MapMappings),
+            InitialPosition = new PositionInfo
+            {
+                X = req.PosX,
+                Y = req.PosY,
+                Theta = req.PosTheta,
+                MapId = req.MapId
+            }
+        };
+
+        var mqttConfig = new MqttBrokerConfig
+        {
+            Address = _config.MqttHost,
+            Port = _config.MqttPort
+        };
+
+        var movementConfig = new MovementConfig();
+        var actionsConfig = new ActionsConfig();
+        var batteryConfig = new BatteryConfig();
+        if (oldMeta != null)
+        {
+            movementConfig.MaxSpeed = oldMeta.MaxSpeed;
+            movementConfig.Acceleration = oldMeta.Acceleration;
+            movementConfig.Deceleration = oldMeta.Deceleration;
+            actionsConfig.LiftDurationMs = oldMeta.LiftDurationMs;
+            actionsConfig.LowerDurationMs = oldMeta.LowerDurationMs;
+            actionsConfig.GenericActionDurationMs = oldMeta.GenericActionDurationMs;
+            actionsConfig.LoadStateDelayMs = oldMeta.LoadStateDelayMs;
+            if (oldMeta.FullChargeHours > 0) batteryConfig.FullChargeHours = oldMeta.FullChargeHours;
+            if (oldMeta.ContinuousOperatingHours > 0) batteryConfig.ContinuousOperatingHours = oldMeta.ContinuousOperatingHours;
+        }
+
+        var agv = new VirtualAgv(
+            agvConfig, mqttConfig, movementConfig, new StatePublishConfig(), actionsConfig, _vehicleLogger, batteryConfig, _timeProvider);
+        agv.SetMovementBlockResolver(FindBlockingAgv);
+        ApplyKnownMapGraphs(agv);
+
+        _fleet[id] = agv;
+        _meta[id] = new AgvMeta
+        {
+            Id = id,
+            Manufacturer = req.Manufacturer,
+            Speed = movementConfig.MaxSpeed,
+            MaxSpeed = movementConfig.MaxSpeed,
+            Acceleration = movementConfig.Acceleration,
+            Deceleration = movementConfig.Deceleration,
+            LiftDurationMs = actionsConfig.LiftDurationMs,
+            LowerDurationMs = actionsConfig.LowerDurationMs,
+            GenericActionDurationMs = actionsConfig.GenericActionDurationMs,
+            LoadStateDelayMs = actionsConfig.LoadStateDelayMs,
+            FullChargeHours = agv.GetFullChargeHours(),
+            ContinuousOperatingHours = agv.GetContinuousOperatingHours(),
+            VehicleShapeId = req.VehicleShapeId,
+            NavigationTechnologyId = req.NavigationTechnologyId,
+            MapMappings = agvConfig.MapMappings
+                .Select(mapping => new AgvMapMapping
+                {
+                    SourceMapId = mapping.SourceMapId,
+                    TargetMapId = mapping.TargetMapId
+                })
+                .ToList()
+        };
+        return agv;
     }
 
     public async Task<bool> StartAgvAsync(string id)
@@ -265,7 +202,7 @@ public class SimulatorService
         if (agv.IsRunning && agv.IsConnected) return true;
         if (!agv.IsConnected) await agv.ConnectAsync();
         await agv.StartAsync();
-        _ = SaveFleetAsync(); // fire-and-forget persist
+        _ = SaveFleetAsync();
         EmitEvent(id, "Started", $"AGV {id} started");
         return true;
     }
@@ -275,7 +212,7 @@ public class SimulatorService
         if (!_fleet.TryGetValue(id, out var agv)) return false;
         if (!agv.IsRunning) return true;
         await agv.StopAsync();
-        _ = SaveFleetAsync(); // fire-and-forget persist
+        _ = SaveFleetAsync();
         EmitEvent(id, "Stopped", $"AGV {id} stopped");
         return true;
     }
@@ -292,7 +229,7 @@ public class SimulatorService
             _meta.TryRemove(id, out _);
             EmitEvent(id, "Deleted", $"AGV {id} removed from fleet");
 
-            _ = SaveFleetAsync(); // fire-and-forget persist
+            _ = SaveFleetAsync();
 
             return true;
         }
@@ -306,7 +243,6 @@ public class SimulatorService
             ? agv.CurrentState.AgvPosition.MapId ?? ""
             : req.MapId;
         agv.SetPosition(req.X, req.Y, req.Theta, effectiveMapId);
-        // Thread-safe debounce: atomically swap the timer reference
         var newTimer = new System.Threading.Timer(_ => { _ = SaveFleetAsync(); }, null, SaveDebounceDelay, Timeout.InfiniteTimeSpan);
         var oldTimer = Interlocked.Exchange(ref _saveDebounceTimer, newTimer);
         oldTimer?.Dispose();
@@ -371,10 +307,7 @@ public class SimulatorService
     {
         if (!_fleet.TryGetValue(id, out var agv)) return false;
         agv.SetBatteryChargeConfig(fullChargeHours);
-        if (_meta.TryGetValue(id, out var m))
-        {
-            m.FullChargeHours = fullChargeHours;
-        }
+        if (_meta.TryGetValue(id, out var m)) m.FullChargeHours = fullChargeHours;
         EmitEvent(id, "BatteryConfigChanged",
             $"AGV {id} full charge time → {fullChargeHours:F2}h");
         _ = SaveFleetAsync();
@@ -385,10 +318,7 @@ public class SimulatorService
     {
         if (!_fleet.TryGetValue(id, out var agv)) return false;
         agv.SetBatteryDrainConfig(continuousOperatingHours);
-        if (_meta.TryGetValue(id, out var m))
-        {
-            m.ContinuousOperatingHours = continuousOperatingHours;
-        }
+        if (_meta.TryGetValue(id, out var m)) m.ContinuousOperatingHours = continuousOperatingHours;
         EmitEvent(id, "BatteryDrainChanged",
             $"AGV {id} continuous runtime → {continuousOperatingHours:F2}h");
         _ = SaveFleetAsync();
@@ -398,32 +328,28 @@ public class SimulatorService
     public int ApplyMotionConfig(IEnumerable<string> ids, double maxSpeed, double acceleration, double deceleration)
     {
         var count = 0;
-        foreach (var id in ids)
-            if (SetMotionConfig(id, maxSpeed, acceleration, deceleration)) count++;
+        foreach (var id in ids) if (SetMotionConfig(id, maxSpeed, acceleration, deceleration)) count++;
         return count;
     }
 
     public int ApplyActionsConfig(IEnumerable<string> ids, int liftMs, int lowerMs, int genericMs, int loadDelayMs)
     {
         var count = 0;
-        foreach (var id in ids)
-            if (SetActionsConfig(id, liftMs, lowerMs, genericMs, loadDelayMs)) count++;
+        foreach (var id in ids) if (SetActionsConfig(id, liftMs, lowerMs, genericMs, loadDelayMs)) count++;
         return count;
     }
 
     public int ApplyBatteryChargeConfig(IEnumerable<string> ids, double fullChargeHours)
     {
         var count = 0;
-        foreach (var id in ids)
-            if (SetBatteryChargeConfig(id, fullChargeHours)) count++;
+        foreach (var id in ids) if (SetBatteryChargeConfig(id, fullChargeHours)) count++;
         return count;
     }
 
     public int ApplyBatteryDrainConfig(IEnumerable<string> ids, double continuousOperatingHours)
     {
         var count = 0;
-        foreach (var id in ids)
-            if (SetBatteryDrainConfig(id, continuousOperatingHours)) count++;
+        foreach (var id in ids) if (SetBatteryDrainConfig(id, continuousOperatingHours)) count++;
         return count;
     }
 
@@ -544,29 +470,17 @@ public class SimulatorService
         {
             _knownMapGraphs.Clear();
             _primaryMapGraph = graph;
-            if (graph != null && !string.IsNullOrWhiteSpace(graph.MapId))
-            {
-                _knownMapGraphs[graph.MapId] = graph;
-            }
+            if (graph != null && !string.IsNullOrWhiteSpace(graph.MapId)) _knownMapGraphs[graph.MapId] = graph;
         }
 
-        foreach (var agv in _fleet.Values)
-            agv.SetMapGraph(graph);
+        foreach (var agv in _fleet.Values) agv.SetMapGraph(graph);
 
-        _logger.LogInformation(
-            "Simulator primary map graph {Action}: MapId={MapId}, Nodes={NodeCount}, Edges={EdgeCount}",
-            graph == null ? "cleared" : "set",
-            graph?.MapId ?? "",
-            graph?.Nodes.Count ?? 0,
-            graph?.Adjacency.Values.Sum(edges => edges.Count) ?? 0);
+        if (graph != null) _logger.LogInformation("Loaded primary map {MapId}", graph.MapId);
     }
 
     public void AddMapGraph(SimMapGraph graph)
     {
-        if (graph == null || string.IsNullOrWhiteSpace(graph.MapId))
-        {
-            return;
-        }
+        if (graph == null || string.IsNullOrWhiteSpace(graph.MapId)) return;
 
         lock (_mapGraphLock)
         {
@@ -574,14 +488,9 @@ public class SimulatorService
             _primaryMapGraph ??= graph;
         }
 
-        foreach (var agv in _fleet.Values)
-            agv.AddMapGraph(graph);
+        foreach (var agv in _fleet.Values) agv.AddMapGraph(graph);
 
-        _logger.LogInformation(
-            "Simulator map graph loaded: MapId={MapId}, Nodes={NodeCount}, Edges={EdgeCount}",
-            graph.MapId,
-            graph.Nodes.Count,
-            graph.Adjacency.Values.Sum(edges => edges.Count));
+        _logger.LogInformation("Loaded map {MapId}", graph.MapId);
     }
 
     public List<AgvSummaryDto> GetFleetSummary()
@@ -649,7 +558,7 @@ public class SimulatorService
 
     private void EmitEvent(string agvId, string type, string message)
     {
-        FleetEvent?.Invoke(new FleetEventDto(agvId, type, message, DateTime.UtcNow));
+        FleetEvent?.Invoke(new FleetEventDto(agvId, type, message, _timeProvider.GetUtcNow().UtcDateTime));
     }
 
     private void ApplyKnownMapGraphs(IVirtualAgv agv)
@@ -665,10 +574,7 @@ public class SimulatorService
                 .ToList();
         }
 
-        if (primary != null)
-        {
-            agv.SetMapGraph(primary);
-        }
+        if (primary != null) agv.SetMapGraph(primary);
 
         foreach (var graph in additional)
         {
@@ -685,7 +591,6 @@ public class SimulatorService
         // Tắt blocking để xe đi xuyên nhau — ACS một mình chịu trách nhiệm cấp đường.
         if (!_config.CollisionBlockingEnabled) return null;
 
-        // ConcurrentDictionary — safe to enumerate without locking
         var moveDx = nextX - currentX;
         var moveDy = nextY - currentY;
         var moveLength = Math.Sqrt(moveDx * moveDx + moveDy * moveDy);
@@ -726,11 +631,7 @@ public class SimulatorService
         return $"02:{(hash >> 16 & 0xFF):X2}:{(hash >> 8 & 0xFF):X2}:{(hash & 0xFF):X2}:00:01";
     }
 
-    // ─── Persistence ───────────────────────────────────────────────
 
-    /// <summary>
-    /// Save current fleet to JSON file (fire-and-forget safe).
-    /// </summary>
     private async Task SaveFleetAsync()
     {
         try
@@ -782,16 +683,11 @@ public class SimulatorService
         }
     }
 
-    /// <summary>
-    /// Restore fleet from saved JSON file on startup.
-    /// Creates AGVs and optionally auto-starts (connects + starts) them.
-    /// </summary>
+    /// <summary>Khôi phục cấu hình và chỉ khởi động lại các xe đang chạy khi tắt simulator.</summary>
     public async Task RestoreFleetAsync()
     {
         var savedAgvs = await _persistence.LoadAsync();
         if (savedAgvs.Count == 0) return;
-
-        _logger.LogInformation("[FleetRestore] Restoring {Count} AGV(s)...", savedAgvs.Count);
 
         foreach (var saved in savedAgvs)
         {
@@ -816,11 +712,11 @@ public class SimulatorService
                 var result = await CreateAgvAsync(req);
                 if (result == null)
                 {
-                    _logger.LogWarning("[FleetRestore] Failed to create AGV {Serial} (duplicate?)", saved.SerialNumber);
+                    _logger.LogWarning("Cannot restore duplicate vehicle {Serial}", saved.SerialNumber);
                     continue;
                 }
 
-                // Restore motion + actions (Speed cũ map sang MaxSpeed để tương thích fleet.json cũ)
+                // Dùng Speed nếu fleet.json cũ thiếu MaxSpeed.
                 var restoreMax = saved.MaxSpeed > 0 ? saved.MaxSpeed : saved.Speed > 0 ? saved.Speed : 1.5;
                 var restoreAccel = saved.Acceleration > 0 ? saved.Acceleration : 0.8;
                 var restoreDecel = saved.Deceleration > 0 ? saved.Deceleration : 0.8;
@@ -830,37 +726,21 @@ public class SimulatorService
                     saved.LowerDurationMs > 0 ? saved.LowerDurationMs : 2000,
                     saved.GenericActionDurationMs > 0 ? saved.GenericActionDurationMs : 3500,
                     saved.LoadStateDelayMs >= 0 ? saved.LoadStateDelayMs : 250);
-                if (saved.FullChargeHours > 0)
-                    SetBatteryChargeConfig(saved.SerialNumber, saved.FullChargeHours);
-                if (saved.ContinuousOperatingHours > 0)
-                    SetBatteryDrainConfig(saved.SerialNumber, saved.ContinuousOperatingHours);
+                if (saved.FullChargeHours > 0) SetBatteryChargeConfig(saved.SerialNumber, saved.FullChargeHours);
+                if (saved.ContinuousOperatingHours > 0) SetBatteryDrainConfig(saved.SerialNumber, saved.ContinuousOperatingHours);
 
-                // Auto-start only AGVs that were running before shutdown.
-                if (saved.AutoStart)
-                {
-                    await StartAgvAsync(saved.SerialNumber);
-                    _logger.LogInformation("[FleetRestore] AGV {Serial} restored and started", saved.SerialNumber);
-                }
-                else
-                {
-                    _logger.LogInformation("[FleetRestore] AGV {Serial} restored (not auto-started)", saved.SerialNumber);
-                }
+                if (saved.AutoStart) await StartAgvAsync(saved.SerialNumber);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "[FleetRestore] Failed to restore AGV {Serial}", saved.SerialNumber);
+                _logger.LogError(ex, "Failed to restore {Serial}", saved.SerialNumber);
             }
         }
-
-        _logger.LogInformation("[FleetRestore] Fleet restoration complete");
     }
 
     private static List<AgvMapMapping> NormalizeMapMappings(IEnumerable<AgvMapMappingDto>? mappings)
     {
-        if (mappings == null)
-        {
-            return new List<AgvMapMapping>();
-        }
+        if (mappings == null) return new List<AgvMapMapping>();
 
         return mappings
             .Where(mapping =>

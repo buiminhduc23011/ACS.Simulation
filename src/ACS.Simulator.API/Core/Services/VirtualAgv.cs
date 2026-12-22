@@ -7,28 +7,11 @@ using System.Threading.Channels;
 
 namespace ACS.Simulator.API.Core.Services;
 
-/// <summary>
-/// Virtual AGV - Simulates a real AGV with movement and action execution capabilities.
-/// Subscribe format: uagv/{manufacturer}/{serialNumber}/order
-///                   uagv/{manufacturer}/{serialNumber}/instantActions
-///                   uagv/{manufacturer}/{serialNumber}/notifications
-/// Publish state:    3s periodic cycle + immediately on state change
-/// Publish viz:      configurable interval while moving
-/// Publish connect:  ONLINE on connect, OFFLINE on disconnect, Last Will = CONNECTIONBROKEN
-///
-/// This file contains: fields, properties, topics, and constructor.
-/// Behaviour is split across partial class files:
-///   VirtualAgv.Mqtt.cs          — MQTT connect / subscribe / publish / disconnect
-///   VirtualAgv.Lifecycle.cs     — Startup / shutdown / actor event loop / timer helpers
-///   VirtualAgv.OrderProcessing.cs — VDA5050 order execution, instant actions
-///   VirtualAgv.Movement.cs      — Movement physics, heading, trajectory, collision
-///   VirtualAgv.State.cs         — State publish, visualization, battery, order-state sync
-///   VirtualAgv.Actions.cs       — PICK/DROP/WAIT, lift/lower, error management
-///   VirtualAgv.ManualControl.cs — Joystick position, map graph, public command APIs
-/// </summary>
+/// <summary>Xe mô phỏng nhận lệnh VDA qua MQTT và xử lý tuần tự trong vòng lặp riêng.</summary>
 public partial class VirtualAgv : IVirtualAgv
 {
     private readonly ILogger<VirtualAgv> _logger;
+    private readonly TimeProvider _timeProvider;
     private readonly AgvConfiguration _config;
     private readonly MqttBrokerConfig _mqttConfig;
     private readonly MovementConfig _movementConfig;
@@ -37,18 +20,16 @@ public partial class VirtualAgv : IVirtualAgv
     private readonly BatteryConfig _batteryConfig;
     private readonly IMqttClient _mqttClient;
 
-    // Battery simulation
     private double _batteryLevel;
     private bool _isCharging = false;
-    private DateTime _lastIdleDrainTime = DateTime.UtcNow;
+    private DateTime _lastIdleDrainTime;
     private bool _batteryWarningActive = false;
 
-    // Edge-aware movement: map graphs for per-edge maxSpeed (supports multi-map)
     private SimMapGraph? _mapGraph;
     private readonly Dictionary<string, SimMapGraph> _mapGraphs = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _mapIdMappings = new(StringComparer.OrdinalIgnoreCase);
     private string _prevNodeId = string.Empty;
-    private double _currentEdgeMaxSpeed = 0.0; // 0 = use default
+    private double _currentEdgeMaxSpeed = 0.0; // 0 dùng tốc độ cấu hình
 
     private Vda5050State _currentState;
     private Vda5050Visualization _currentVisualization;
@@ -61,7 +42,6 @@ public partial class VirtualAgv : IVirtualAgv
     private bool _isRunning = false;
     private bool _disposed = false;
 
-    // Actor-loop: all state mutations serialized through bounded channel.
     // Không readonly: StopAsync complete channel rồi tạo lại để Start sau đó hoạt động.
     private Channel<AgvCommand> _commandChannel;
     private CancellationTokenSource? _loopCts;
@@ -70,21 +50,19 @@ public partial class VirtualAgv : IVirtualAgv
     private Task? _disconnectTask;
     private bool _mqttHandlerAttached;
 
-    // Manual position (joystick) control: auto-stop visualization after inactivity
     private Timer? _manualPositionTimer;
     private DateTime _lastManualPositionUpdate = DateTime.MinValue;
     private static readonly TimeSpan ManualPositionTimeout = TimeSpan.FromMilliseconds(500);
     private const double MovementHeadingAlignmentTolerance = Math.PI / 4.0;
     private const double ManualVelocityEpsilon = 1e-3;
 
-    // Movement state
     private double _currentX;
     private double _currentY;
     private double _currentTheta;
     private string _currentMapId;
     private double _targetX;
     private double _targetY;
-    private double _targetTheta; // Desired body heading while moving
+    private double _targetTheta;
     private double? _arrivalTheta;
     private bool _isReversing;
     private bool _isMoving = false;
@@ -93,27 +71,22 @@ public partial class VirtualAgv : IVirtualAgv
     // Tốc độ thẳng tức thời (m/s) — tăng theo Acceleration, giảm theo Deceleration, kẹp bởi MaxSpeed.
     private double _currentSpeed = 0.0;
 
-    // Curved trajectory state
     private List<(double X, double Y)>? _activeTrajectoryPoints;
     private int _currentTrajectorySegmentIndex = 0;
 
     private Func<string, double, double, double, double, double, bool, string, string?>? _movementBlockResolver;
     private string? _currentMovementBlocker;
-    private DateTime _lastBlockLogAt = DateTime.MinValue;
     private DateTime _lastManualPoseAt = DateTime.MinValue;
 
-    // Action state
     private bool _hasLoad = false;
     private CancellationTokenSource? _actionCts;
     // Test hook: giữ action ở WAITING, không cho FINISHED cho tới khi tắt.
     private volatile bool _holdActions;
     // True khi event loop đang bị hold; timer không enqueue để tránh dồn channel.
     private volatile bool _actionHoldBlocking;
-    // Latched immediately on MQTT startPause so movement stops even while the event loop
-    // is blocked inside a long-running pick/drop. stopPause clears it.
+    // MQTT đặt cờ pause ngay cả khi vòng lặp còn bận pick/drop.
     private volatile bool _pauseLatched;
 
-    // ACS inbound MQTT debug ring buffer (order + instantActions)
     private const double MaxOrderEchoDelaySeconds = 300.0;
     private double _orderEchoDelaySeconds;
     public double OrderEchoDelaySeconds => _orderEchoDelaySeconds;
@@ -121,10 +94,8 @@ public partial class VirtualAgv : IVirtualAgv
     private readonly object _inboundMessagesLock = new();
     private readonly LinkedList<InboundMqttMessage> _inboundMessages = new();
 
-    // Latest ACS screen notification (notifications topic); null after CLEAR or expiry.
     private volatile ScreenNotification? _activeNotification;
 
-    // Topics following custom format: uagv/{manufacturer}/{serialNumber}/{topicType}
     private string StateTopic         => $"uagv/v2/{_config.Manufacturer}/{_config.SerialNumber}/state";
     private string VisualizationTopic => $"uagv/v2/{_config.Manufacturer}/{_config.SerialNumber}/visualization";
     private string OrderTopic         => $"uagv/v2/{_config.Manufacturer}/{_config.SerialNumber}/order";
@@ -140,7 +111,7 @@ public partial class VirtualAgv : IVirtualAgv
     public bool IsHoldingActions => _holdActions;
     public Vda5050State CurrentState => _currentState;
     public ScreenNotification? ActiveNotification =>
-        _activeNotification is { } n && n.ExpiresAtUtc <= DateTime.UtcNow ? null : _activeNotification;
+        _activeNotification is { } n && n.ExpiresAtUtc <= _timeProvider.GetUtcNow().UtcDateTime ? null : _activeNotification;
 
     public VirtualAgv(
         AgvConfiguration config,
@@ -150,7 +121,20 @@ public partial class VirtualAgv : IVirtualAgv
         ActionsConfig actionsConfig,
         ILogger<VirtualAgv> logger,
         BatteryConfig? batteryConfig = null)
+        : this(config, mqttConfig, movementConfig, statePublishConfig, actionsConfig, logger, batteryConfig, TimeProvider.System) { }
+
+    internal VirtualAgv(
+        AgvConfiguration config,
+        MqttBrokerConfig mqttConfig,
+        MovementConfig movementConfig,
+        StatePublishConfig statePublishConfig,
+        ActionsConfig actionsConfig,
+        ILogger<VirtualAgv> logger,
+        BatteryConfig? batteryConfig,
+        TimeProvider timeProvider)
     {
+        _timeProvider = timeProvider;
+        _lastIdleDrainTime = _timeProvider.GetUtcNow().UtcDateTime;
         _config = config;
         _mqttConfig = mqttConfig;
         _movementConfig = movementConfig;
@@ -159,16 +143,11 @@ public partial class VirtualAgv : IVirtualAgv
         _batteryConfig = batteryConfig ?? new BatteryConfig();
         _logger = logger;
 
-        // Initialize battery
         _batteryLevel = _batteryConfig.InitialLevel;
 
-        // Initialize position
         foreach (var mapping in config.MapMappings)
         {
-            if (string.IsNullOrWhiteSpace(mapping.SourceMapId) || string.IsNullOrWhiteSpace(mapping.TargetMapId))
-            {
-                continue;
-            }
+            if (string.IsNullOrWhiteSpace(mapping.SourceMapId) || string.IsNullOrWhiteSpace(mapping.TargetMapId)) continue;
 
             _mapIdMappings[mapping.SourceMapId.Trim()] = mapping.TargetMapId.Trim();
         }
@@ -179,11 +158,10 @@ public partial class VirtualAgv : IVirtualAgv
         _targetTheta = _currentTheta;
         _currentMapId = ResolveInboundMapId(config.InitialPosition.MapId);
 
-        // Initialize state
         _currentState = new Vda5050State
         {
             HeaderId = 0,
-            Timestamp = DateTime.UtcNow.ToString("o"),
+            Timestamp = _timeProvider.GetUtcNow().UtcDateTime.ToString("o"),
             Version = "2.0.0",
             Manufacturer = config.Manufacturer,
             SerialNumber = config.SerialNumber,
@@ -224,11 +202,10 @@ public partial class VirtualAgv : IVirtualAgv
             Errors = new List<VdaError>()
         };
 
-        // Initialize visualization
         _currentVisualization = new Vda5050Visualization
         {
             HeaderId = 0,
-            Timestamp = DateTime.UtcNow,
+            Timestamp = _timeProvider.GetUtcNow().UtcDateTime,
             Version = "2.0.0",
             Manufacturer = config.Manufacturer,
             SerialNumber = config.SerialNumber,
@@ -243,11 +220,9 @@ public partial class VirtualAgv : IVirtualAgv
             Velocity = new Velocity { Vx = 0, Vy = 0, Omega = 0 }
         };
 
-        // Create MQTT client
         var factory = new MqttFactory();
         _mqttClient = factory.CreateMqttClient();
 
-        // Bounded channel for actor loop; never drop commands (especially ProcessOrderCmd).
         _commandChannel = CreateCommandChannel();
     }
 
@@ -261,8 +236,7 @@ public partial class VirtualAgv : IVirtualAgv
 
     private int CalculateReach(double batteryLevel)
     {
-        if (!_batteryConfig.Enabled)
-            return 10000;
+        if (!_batteryConfig.Enabled) return 10000;
 
         // Quãng đường ước lượng từ thời gian chạy còn lại × trần tốc độ hiện tại.
         if (_batteryConfig.DrainRateDrivingPerMinute > 0)
@@ -272,8 +246,7 @@ public partial class VirtualAgv : IVirtualAgv
             return (int)(remainingMinutes * 60.0 * speedRef);
         }
 
-        if (_batteryConfig.DrainRatePerMeter <= 0)
-            return 10000;
+        if (_batteryConfig.DrainRatePerMeter <= 0) return 10000;
             
         return (int)(batteryLevel / _batteryConfig.DrainRatePerMeter);
     }

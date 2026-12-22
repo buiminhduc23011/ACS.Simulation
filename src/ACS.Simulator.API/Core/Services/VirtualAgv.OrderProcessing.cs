@@ -2,120 +2,59 @@ using System.Globalization;
 using System.Linq;
 using System.Text.Json;
 using ACS.Simulator.API.Core.Models;
-using ACS.Simulator.API.Core.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace ACS.Simulator.API.Core.Services;
 
-/// <summary>
-/// VirtualAgv — Order processing: receive VDA5050 orders, execute nodes, handle instant actions, cancel orders.
-/// </summary>
+/// <summary>Nhận order, chạy từng node và xử lý instant action trong vòng lặp của xe.</summary>
 public partial class VirtualAgv
 {
     private async Task ProcessOrderAsync(Vda5050Order order)
     {
+        if (PendingCancel is not null) return;
         var effectiveOrder = TranslateIncomingOrderMapIds(order);
-
-        if (_currentOrder != null)
-        {
-            if (_currentOrder.OrderId == effectiveOrder.OrderId &&
-                effectiveOrder.OrderUpdateId <= _currentOrder.OrderUpdateId)
-            {
-                _logger.LogInformation(
-                    "AGV {SerialNumber} ignored stale/duplicate order message: orderId={OrderId}, updateId={IncomingUpdateId}, currentUpdateId={CurrentUpdateId}",
-                    _config.SerialNumber,
-                    effectiveOrder.OrderId,
-                    effectiveOrder.OrderUpdateId,
-                    _currentOrder.OrderUpdateId);
-                return;
-            }
-
-            // Guard against delayed ORDER UPDATE from a previous orderId after we've switched to a new order.
-            if (_currentOrder.OrderId != effectiveOrder.OrderId && effectiveOrder.OrderUpdateId > 0)
-            {
-                _logger.LogWarning(
-                    "AGV {SerialNumber} ignored stale foreign order update: incomingOrderId={IncomingOrderId}, incomingUpdateId={IncomingUpdateId}, activeOrderId={ActiveOrderId}",
-                    _config.SerialNumber,
-                    effectiveOrder.OrderId,
-                    effectiveOrder.OrderUpdateId,
-                    _currentOrder.OrderId);
-                return;
-            }
-        }
-
-        // Check if this is an order update (same orderId, higher updateId)
-        bool isOrderUpdate = _currentOrder != null
-            && _currentOrder.OrderId == effectiveOrder.OrderId
-            && effectiveOrder.OrderUpdateId > _currentOrder.OrderUpdateId;
+        bool isOrderUpdate = _currentOrder != null && _currentOrder.OrderId == effectiveOrder.OrderId;
+        if (isOrderUpdate && effectiveOrder.OrderUpdateId <= _currentOrder!.OrderUpdateId) return;
+        if (_currentOrder != null && !isOrderUpdate && effectiveOrder.OrderUpdateId > 0) return;
 
         if (isOrderUpdate)
         {
-            _logger.LogInformation("AGV {SerialNumber} received ORDER UPDATE {OrderId} (updateId: {OldUpdateId} -> {NewUpdateId})",
-                _config.SerialNumber, effectiveOrder.OrderId, _currentOrder!.OrderUpdateId, effectiveOrder.OrderUpdateId);
-
-            // Extensions are merged in the actor path and must preserve the live action CTS.
+            // Nối tuyến không thay token của action đang chạy.
             await ApplyCompatibilityOrderUpdateAsync(effectiveOrder);
             return;
         }
 
-        // VDA5050 Validation for new order
         if (effectiveOrder.Nodes.Count == 0)
         {
-            _logger.LogWarning("AGV {SerialNumber} rejected new order {OrderId}: order has no nodes", _config.SerialNumber, effectiveOrder.OrderId);
+            _logger.LogWarning("{Serial} rejected new order {OrderId}: order has no nodes", _config.SerialNumber, effectiveOrder.OrderId);
             _currentState.Errors.Add(new VdaError { ErrorType = "orderError", ErrorLevel = "WARNING", ErrorDescription = "Order has no nodes" });
             await PublishStateAsync(true);
             return;
         }
 
-        // The vehicle owns its charging transition before it starts a new navigation order.
         if (_isCharging)
         {
             _isCharging = false;
             _currentState.BatteryState.Charging = false;
-            _logger.LogInformation(
-                "AGV {SerialNumber} stopped charging before accepting navigation order {OrderId}",
-                _config.SerialNumber,
-                effectiveOrder.OrderId);
         }
 
-        var incomingFirstNode = effectiveOrder.Nodes[0];
-
-        // New order - reset and start fresh. Keep a live action CTS so cancelOrder/E-stop
-        // can interrupt pick/drop; startPause never owns this token.
+        // Token thuộc order, chỉ hủy khi thay lệnh, cancel hoặc dừng khẩn.
         _actionCts?.Cancel();
         _actionCts?.Dispose();
         _actionCts = new CancellationTokenSource();
-        _currentOrder = CloneIncomingOrder(effectiveOrder);
+        _currentOrder = effectiveOrder;
         _currentNodeIndex = -1;
-        _isMoving = false;
-        _isRotating = false;
-        _isReversing = false;
-        _currentSpeed = 0.0;
-        _arrivalTheta = null;
-        _targetTheta = _currentTheta;
-        _currentMovementBlocker = null;
-        // Order mới = đứng yên cho tới hop đầu tiên; tránh publish Driving=true cũ
-        // rồi departure publish lại (cặp trùng) khi wasDriving còn true.
-        _currentState.Driving = false;
+        StopMovement();
 
         _currentState.OrderId = effectiveOrder.OrderId;
         _currentState.OrderUpdateId = effectiveOrder.OrderUpdateId;
         _currentState.NewBaseRequest = false;
         _currentState.ActionStates.Clear();
         _currentState.EdgeStates.Clear();
+        SetEdgeActionStates();
 
-        var releasedNodes = effectiveOrder.Nodes.Where(n => n.Released).Select(n => n.NodeId).ToList();
-        var unreleasedNodes = effectiveOrder.Nodes.Where(n => !n.Released).Select(n => n.NodeId).ToList();
-
-        _logger.LogInformation("AGV {SerialNumber} processing NEW order {OrderId} - Nodes: {TotalCount} (released: [{Released}], unreleased: [{Unreleased}])",
-            _config.SerialNumber, effectiveOrder.OrderId, effectiveOrder.Nodes.Count,
-            string.Join(", ", releasedNodes),
-            string.Join(", ", unreleasedNodes));
-
-        // Publish state immediately on order received (state change)
         await PublishStateAsync(true);
 
-        // Start executing order
         await ExecuteNextNodeAsync();
     }
 
@@ -215,110 +154,45 @@ public partial class VirtualAgv
         var previousCursorNode = TryGetCurrentTargetNode(previousOrder);
         var previousOrderCompleted = _currentNodeIndex >= previousOrder.Nodes.Count;
 
-        if (!TryMergeOrderUpdate(previousOrder, order, out var mergedOrder, out var mergeFailure))
+        if (!TryMergeOrderUpdate(previousOrder, order, out var mergedOrder))
         {
-            _logger.LogWarning(
-                "AGV {SerialNumber} kept order {OrderId} update {CurrentUpdateId}; rejected discontinuous update {IncomingUpdateId}. reason={Reason}",
-                _config.SerialNumber,
-                previousOrder.OrderId,
-                previousOrder.OrderUpdateId,
-                order.OrderUpdateId,
-                mergeFailure);
-            _currentState.NewBaseRequest = true;
-            await PublishStateAsync(true);
+            await RequestNewBaseAsync();
             return;
         }
 
-        var cursorIndex = -1;
-        if (previousCursorNode != null &&
-            !TryFindOrderNodeIndex(mergedOrder.Nodes, previousCursorNode.NodeId, previousCursorNode.SequenceId, out cursorIndex))
+        if (previousCursorNode != null || previousOrderCompleted)
         {
-            _logger.LogWarning(
-                "AGV {SerialNumber} kept order {OrderId} update {CurrentUpdateId}; rejected update {IncomingUpdateId} because the active target {TargetNodeId}/{TargetSequenceId} is absent.",
-                _config.SerialNumber,
-                previousOrder.OrderId,
-                previousOrder.OrderUpdateId,
-                order.OrderUpdateId,
-                previousCursorNode.NodeId,
-                previousCursorNode.SequenceId);
-            _currentState.NewBaseRequest = true;
-            await PublishStateAsync(true);
-            return;
-        }
-
-        if (previousOrderCompleted &&
-            !TryFindOrderNodeIndex(
-                mergedOrder.Nodes,
-                _currentState.LastNodeId,
-                _currentState.LastNodeSequenceId,
-                out cursorIndex))
-        {
-            _logger.LogWarning(
-                "AGV {SerialNumber} kept order {OrderId} update {CurrentUpdateId}; rejected extension {IncomingUpdateId} because completed base {LastNodeId}/{LastNodeSequenceId} is absent.",
-                _config.SerialNumber,
-                previousOrder.OrderId,
-                previousOrder.OrderUpdateId,
-                order.OrderUpdateId,
-                _currentState.LastNodeId,
-                _currentState.LastNodeSequenceId);
-            _currentState.NewBaseRequest = true;
-            await PublishStateAsync(true);
-            return;
+            var nodeId = previousCursorNode?.NodeId ?? _currentState.LastNodeId;
+            var sequence = previousCursorNode?.SequenceId ?? _currentState.LastNodeSequenceId;
+            if (!TryFindOrderNodeIndex(mergedOrder.Nodes, nodeId, sequence, out var cursorIndex))
+            {
+                _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because node {NodeId}/{Sequence} is missing",
+                    _config.SerialNumber, order.OrderUpdateId, order.OrderId, nodeId, sequence);
+                await RequestNewBaseAsync();
+                return;
+            }
+            _currentNodeIndex = cursorIndex;
         }
 
         _currentOrder = mergedOrder;
         _currentState.OrderId = order.OrderId;
         _currentState.OrderUpdateId = order.OrderUpdateId;
 
-        if (previousCursorNode != null || previousOrderCompleted)
-        {
-            _currentNodeIndex = cursorIndex;
-        }
+        SetEdgeActionStates(previousOrder);
 
-        if (_isMoving)
+        if (_isMoving || !HasReleasedNodeAfterCursor(_currentOrder.Nodes, _currentNodeIndex))
         {
-            _logger.LogInformation(
-                "AGV {SerialNumber} merged ORDER UPDATE {OrderId} ({OldUpdateId} -> {NewUpdateId}) while preserving active target {TargetNodeId}/{TargetSequenceId}",
-                _config.SerialNumber,
-                order.OrderId,
-                previousOrder.OrderUpdateId,
-                order.OrderUpdateId,
-                previousCursorNode?.NodeId ?? "none",
-                previousCursorNode?.SequenceId);
             await PublishStateAsync(true);
             return;
         }
 
-        var shouldResume = HasReleasedNodeAfterCursor(_currentOrder.Nodes, _currentNodeIndex);
-
-        // A wait for the next released node is not a new-base request per VDA5050.
-        // Keep NewBaseRequest as-is (normally false) so ACS keeps extending.
-        if (!shouldResume)
-        {
-            _logger.LogInformation(
-                "AGV {SerialNumber} merged ORDER UPDATE {OrderId} and is waiting at cursor {Cursor} for the next released node.",
-                _config.SerialNumber,
-                order.OrderId,
-                _currentNodeIndex);
-            await PublishStateAsync(true);
-            return;
-        }
-
-        _logger.LogInformation(
-            "AGV {SerialNumber} merged ORDER UPDATE {OrderId}; resuming from cursor {Cursor} on the retained order path.",
-            _config.SerialNumber,
-            order.OrderId,
-            _currentNodeIndex);
+        // ExecuteNextNodeAsync sẽ gửi trạng thái khi xe bắt đầu đi tiếp.
         _currentState.NewBaseRequest = false;
-        // Không publish ở đây: ExecuteNextNodeAsync bên dưới sẽ publish 1 lần
-        // duy nhất (Driving false->true). Publish merge ở đây tạo cặp
-        // Chờ/Đang Chạy cùng timestamp trong lịch sử ACS.
         await ExecuteNextNodeAsync();
     }
 
-    private Vda5050Order CloneIncomingOrder(Vda5050Order order)
-    {
-        return new Vda5050Order
+    private static Vda5050Order CloneIncomingOrder(Vda5050Order order)
+        => new()
         {
             HeaderId = order.HeaderId,
             Timestamp = order.Timestamp,
@@ -328,27 +202,27 @@ public partial class VirtualAgv
             OrderId = order.OrderId,
             OrderUpdateId = order.OrderUpdateId,
             ZoneSetId = order.ZoneSetId,
-            Nodes = order.Nodes
-                .OrderBy(node => node.SequenceId)
-                .ToList(),
-            Edges = order.Edges
-                .OrderBy(edge => edge.SequenceId)
-                .ToList()
+            Nodes = order.Nodes.OrderBy(node => node.SequenceId).ToList(),
+            Edges = order.Edges.OrderBy(edge => edge.SequenceId).ToList()
         };
+
+    private async Task RequestNewBaseAsync()
+    {
+        _currentState.NewBaseRequest = true;
+        await PublishStateAsync(true);
     }
 
-    private static bool TryMergeOrderUpdate(
+    private bool TryMergeOrderUpdate(
         Vda5050Order currentOrder,
         Vda5050Order incomingOrder,
-        out Vda5050Order mergedOrder,
-        out string failure)
+        out Vda5050Order mergedOrder)
     {
         mergedOrder = null!;
-        failure = string.Empty;
 
         if (incomingOrder.Nodes.Count == 0)
         {
-            failure = "incoming_order_has_no_nodes";
+            _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because it has no nodes",
+                _config.SerialNumber, incomingOrder.OrderUpdateId, incomingOrder.OrderId);
             return false;
         }
 
@@ -362,7 +236,8 @@ public partial class VirtualAgv
 
         if (matchingAnchor == null)
         {
-            failure = $"missing_anchor:{firstIncomingNode.NodeId}/{firstIncomingNode.SequenceId}";
+            _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because it starts at unknown node {NodeId}/{Sequence}",
+                _config.SerialNumber, incomingOrder.OrderUpdateId, incomingOrder.OrderId, firstIncomingNode.NodeId, firstIncomingNode.SequenceId);
             return false;
         }
 
@@ -375,7 +250,8 @@ public partial class VirtualAgv
 
         if (mergedNodes.Select(node => node.SequenceId).Distinct().Count() != mergedNodes.Count)
         {
-            failure = "duplicate_node_sequence";
+            _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because node sequences repeat",
+                _config.SerialNumber, incomingOrder.OrderUpdateId, incomingOrder.OrderId);
             return false;
         }
 
@@ -405,34 +281,31 @@ public partial class VirtualAgv
 
     private Node? TryGetCurrentTargetNode(Vda5050Order order)
     {
-        if (_currentNodeIndex < 0 || _currentNodeIndex >= order.Nodes.Count)
-        {
-            return null;
-        }
+        if (_currentNodeIndex < 0 || _currentNodeIndex >= order.Nodes.Count) return null;
 
         return order.Nodes[_currentNodeIndex];
     }
 
-    private void StopActiveMovementForCompatibilityUpdate()
+    private void PauseMovement()
     {
         _isMoving = false;
+        _currentSpeed = 0.0;
+        _currentState.Driving = false;
+        ZeroStoppedVelocities();
+        StopVisualizationTimer();
+    }
+
+    private void StopMovement()
+    {
+        PauseMovement();
         _isRotating = false;
         _isReversing = false;
-        _currentSpeed = 0.0;
         _arrivalTheta = null;
         _targetTheta = _currentTheta;
         _currentMovementBlocker = null;
         _activeTrajectoryPoints = null;
         _currentTrajectorySegmentIndex = 0;
         _currentEdgeMaxSpeed = 0.0;
-        _currentState.Driving = false;
-        _currentState.Velocity!.Vx = 0;
-        _currentState.Velocity.Vy = 0;
-        _currentState.Velocity.Omega = 0;
-        _currentVisualization.Velocity!.Vx = 0;
-        _currentVisualization.Velocity.Vy = 0;
-        _currentVisualization.Velocity.Omega = 0;
-        StopVisualizationTimer();
     }
 
     private static bool TryFindOrderNodeIndex(
@@ -442,10 +315,7 @@ public partial class VirtualAgv
         out int index)
     {
         index = -1;
-        if (string.IsNullOrWhiteSpace(nodeId))
-        {
-            return false;
-        }
+        if (string.IsNullOrWhiteSpace(nodeId)) return false;
 
         index = nodes
             .Select((node, idx) => new { node, idx })
@@ -472,13 +342,8 @@ public partial class VirtualAgv
         Node startNode,
         Node endNode)
     {
-        var pairMatches = edges
-            .Where(edge =>
-                edge.StartNodeId.Equals(startNode.NodeId, StringComparison.OrdinalIgnoreCase) &&
-                edge.EndNodeId.Equals(endNode.NodeId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        return pairMatches.FirstOrDefault(edge =>
+        return edges.FirstOrDefault(edge =>
+            NodeIdsEqual(edge.StartNodeId, startNode.NodeId) && NodeIdsEqual(edge.EndNodeId, endNode.NodeId) &&
             EdgeSequenceMatchesOccurrence(edge.SequenceId, startNode.SequenceId, endNode.SequenceId));
     }
 
@@ -494,141 +359,52 @@ public partial class VirtualAgv
 
     private async Task ExecuteNextNodeAsync()
     {
-        if (_currentOrder == null || _currentOrder.Nodes.Count == 0)
-            return;
+        if (_currentOrder == null || _currentOrder.Nodes.Count == 0) return;
 
         _currentNodeIndex++;
 
         if (_currentNodeIndex >= _currentOrder.Nodes.Count)
         {
-            _logger.LogInformation("AGV {SerialNumber} completed order {OrderId}",
-                _config.SerialNumber, _currentOrder.OrderId);
+            _logger.LogInformation("{Serial} completed order {OrderId}", _config.SerialNumber, _currentOrder.OrderId);
 
-            _currentState.Driving = false;
-            _isMoving = false;
-            _isRotating = false;
-            _isReversing = false;
-            _currentSpeed = 0.0;
-            _currentEdgeMaxSpeed = 0.0;
-            _arrivalTheta = null;
-            _targetTheta = _currentTheta;
-
-            StopVisualizationTimer();
-
+            StopMovement();
             await PublishStateAsync(true);
             return;
         }
 
         var node = _currentOrder.Nodes[_currentNodeIndex];
 
-        // VDA5050 Horizon Control: Check if node is released
         if (!node.Released)
         {
-            _logger.LogWarning("AGV {SerialNumber} waiting at node index {Index} - next node {NodeId} is NOT RELEASED (traffic control)",
-                _config.SerialNumber, _currentNodeIndex - 1, node.NodeId);
-
-            // A release-boundary wait is NOT a request for a new base per VDA5050:
-            // the AGV simply stops and waits for the fleet manager to extend the order.
-            // newBaseRequest must stay false here so ACS keeps dispatching EXTENSIONs.
-            _isMoving = false;
-            _currentSpeed = 0.0;
-            _currentState.Driving = false;
-            ZeroStoppedVelocities();
-            StopVisualizationTimer();
+            // Xe đợi ACS mở thêm đường mà không yêu cầu base mới.
+            PauseMovement();
             await PublishStateAsync(true);
 
-            // Decrement index to retry this node when order is updated
             _currentNodeIndex--;
             return;
         }
 
-        // Reset NewBaseRequest if we can proceed
         _currentState.NewBaseRequest = false;
-
-        _logger.LogInformation("AGV {SerialNumber} executing node {NodeId} (sequence {Sequence}, released: {Released})",
-            _config.SerialNumber, node.NodeId, node.SequenceId, node.Released);
 
         if (node.NodePosition != null)
         {
-            // Track previous node id for edge-aware speed lookup
-            var previousNode = _currentNodeIndex > 0 && _currentOrder.Nodes.Count > 0
-                ? _currentOrder.Nodes[_currentNodeIndex - 1]
-                : null;
+            var previousNode = _currentNodeIndex > 0 ? _currentOrder.Nodes[_currentNodeIndex - 1] : null;
             _prevNodeId = previousNode?.NodeId ?? string.Empty;
-            var orderEdge = previousNode != null
-                ? FindOrderEdge(previousNode, node)
-                : null;
+            var orderEdge = GetCurrentEdge();
 
             if (previousNode != null && orderEdge == null)
             {
-                _logger.LogError(
-                    "AGV {SerialNumber} cannot execute node {NodeId}/{SequenceId}: retained order has no edge from {PreviousNodeId}/{PreviousSequenceId}.",
-                    _config.SerialNumber,
-                    node.NodeId,
-                    node.SequenceId,
-                    previousNode.NodeId,
-                    previousNode.SequenceId);
+                _logger.LogError("{Serial} cannot run {OrderId} because the edge from {From}/{Start} to {To}/{End} is missing",
+                    _config.SerialNumber, _currentOrder.OrderId, previousNode.NodeId, previousNode.SequenceId, node.NodeId, node.SequenceId);
                 _currentNodeIndex--;
                 _currentState.NewBaseRequest = true;
-                _isMoving = false;
-                _currentSpeed = 0.0;
-                _currentState.Driving = false;
-                ZeroStoppedVelocities();
-                StopVisualizationTimer();
+                PauseMovement();
                 await PublishStateAsync(true);
                 return;
             }
 
-            _targetX = node.NodePosition.X;
-            _targetY = node.NodePosition.Y;
+            PrepareMovement(node, orderEdge);
 
-            // Generate curved trajectory points if needed
-            if (orderEdge != null && orderEdge.Trajectory?.ControlPoints?.Count > 0)
-            {
-                // Canonical VDA NURBS control points include start/end. CurveUtils treats CPs as interior handles.
-                var cps = orderEdge.Trajectory.ControlPoints;
-                var degree = orderEdge.Trajectory.Degree > 0 ? orderEdge.Trajectory.Degree : (cps.Count >= 4 ? 3 : 2);
-                List<ACS.Simulator.API.Core.Models.ControlPoint> handles;
-                if (degree == 2 && cps.Count == 3)
-                    handles = new List<ACS.Simulator.API.Core.Models.ControlPoint> { cps[1] };
-                else if (degree == 3 && cps.Count == 4)
-                    handles = new List<ACS.Simulator.API.Core.Models.ControlPoint> { cps[1], cps[2] };
-                else if (cps.Count > 2)
-                    handles = cps.Skip(1).Take(cps.Count - 2).ToList();
-                else
-                    handles = cps;
-
-                _activeTrajectoryPoints = CurveUtils.GenerateCurvePoints(
-                    _currentX, _currentY,
-                    _targetX, _targetY,
-                    handles,
-                    50 // 50 segments for smooth movement
-                );
-                _currentTrajectorySegmentIndex = 0;
-            }
-            else
-            {
-                _activeTrajectoryPoints = null;
-                _currentTrajectorySegmentIndex = 0;
-            }
-
-            ConfigureMovementPlan(node, orderEdge);
-
-            // ── Cross-Map: propagate MapId to state and visualization ──
-            var previousMapId = _currentMapId;
-            _currentMapId = node.NodePosition.MapId;
-            if (_currentState.AgvPosition != null)
-                _currentState.AgvPosition.MapId = _currentMapId;
-            if (_currentVisualization?.AgvPosition != null)
-                _currentVisualization.AgvPosition.MapId = _currentMapId;
-            if (!string.IsNullOrEmpty(previousMapId) && previousMapId != _currentMapId)
-            {
-                _logger.LogInformation(
-                    "AGV {Serial}: Map transition {PrevMap} → {NewMap} at node {NodeId}",
-                    _config.SerialNumber, previousMapId, _currentMapId, node.NodeId);
-            }
-
-            // Consume a pause or error that arrived during station action before rolling to next hop.
             if (_pauseLatched || _currentState.Paused || _currentState.Errors.Count > 0)
             {
                 if (_pauseLatched || _currentState.Paused)
@@ -636,16 +412,8 @@ public partial class VirtualAgv
                     _pauseLatched = true;
                     _currentState.Paused = true;
                 }
-                _isMoving = false;
-                _currentSpeed = 0.0;
-                _currentState.Driving = false;
-                ZeroStoppedVelocities();
-                StopVisualizationTimer();
+                PauseMovement();
                 _currentNodeIndex--;
-                _logger.LogInformation(
-                    "AGV {SerialNumber} held at node {NodeId} — pause/error pending, waiting before movement",
-                    _config.SerialNumber,
-                    node.NodeId);
                 await PublishStateAsync(true);
                 return;
             }
@@ -653,45 +421,21 @@ public partial class VirtualAgv
             bool wasDriving = _currentState.Driving;
             _isMoving = true;
             _currentState.Driving = true;
+            SetEdgeActions(orderEdge, "RUNNING");
 
-            // Cache the current edge maxSpeed (0 = không giới hạn từ order, dùng MaxSpeed cấu hình)
+            // Qua node trung gian, chỉ giảm tốc khi chặng mới giới hạn thấp hơn.
             _currentEdgeMaxSpeed = orderEdge?.MaxSpeed ?? 0.0;
-            // Giữ tốc độ hiện tại khi qua node trung gian để không giật cục:
-            // chỉ kẹp xuống nếu trần edge mới / MaxSpeed thấp hơn tốc độ đang chạy.
-            {
-                double newCruise = _currentEdgeMaxSpeed > 0
-                    ? Math.Min(_currentEdgeMaxSpeed, _movementConfig.MaxSpeed)
-                    : _movementConfig.MaxSpeed;
-                newCruise = Math.Max(0.0, newCruise);
-                if (_currentSpeed > newCruise)
-                    _currentSpeed = newCruise;
-            }
+            var limit = _currentEdgeMaxSpeed > 0 ? Math.Min(_currentEdgeMaxSpeed, _movementConfig.MaxSpeed) : _movementConfig.MaxSpeed;
+            _currentSpeed = Math.Min(_currentSpeed, Math.Max(0.0, limit));
 
             StartVisualizationTimer();
 
-            // Transit giữa 2 node (wasDriving=true nhờ fix arrival): bỏ publish
-            // departure trùng lặp — periodic 2s sẽ đồng bộ NodeStates/EdgeStates.
-            // Chỉ publish khi bắt đầu chạy từ trạng thái đứng yên.
-            if (!wasDriving)
-            {
-                await PublishStateAsync(true);
-            }
-            else
-            {
-                _logger.LogDebug("AGV {SerialNumber} transit — skip departure publish (already Driving)",
-                    _config.SerialNumber);
-            }
-
-            _logger.LogInformation(
-                "AGV {SerialNumber} moving to ({X}, {Y}) with heading {Heading:F2} rad ({Direction})",
-                _config.SerialNumber,
-                _targetX,
-                _targetY,
-                _targetTheta,
-                _isReversing ? "reverse" : "forward");
+            // Xe đã chạy qua node trung gian thì bản tin định kỳ sẽ cập nhật chặng tiếp.
+            if (!wasDriving) await PublishStateAsync(true);
         }
         else
         {
+            FinishEdgeActions();
             await ExecuteNodeActionsAsync(node);
             await ExecuteNextNodeAsync();
         }
@@ -708,21 +452,13 @@ public partial class VirtualAgv
 
     private async Task ExecuteNodeActionsAsync(Node node)
     {
-        if (node.Actions == null || node.Actions.Count == 0)
-        {
-            return;
-        }
-
-        foreach (var action in node.Actions)
-        {
-            await ExecuteActionAsync(action);
-        }
+        if (node.Actions == null || node.Actions.Count == 0) return;
+        foreach (var action in node.Actions) await ExecuteActionAsync(action);
     }
 
     private Edge? FindOrderEdge(Node startNode, Node endNode)
     {
-        if (_currentOrder == null)
-            return null;
+        if (_currentOrder == null) return null;
 
         return FindEdgeOccurrence(_currentOrder.Edges, startNode, endNode);
     }
@@ -731,78 +467,47 @@ public partial class VirtualAgv
     {
         foreach (var action in instantActions.Actions)
         {
-            _logger.LogInformation("AGV {SerialNumber} processing instant action: {ActionType} (id: {ActionId})",
-                _config.SerialNumber, action.ActionType, action.ActionId);
+            var normalizedActionType = NormalizeInstantActionType(action.ActionType);
+            if (normalizedActionType == InstantActionType.CancelOrder && (PendingCancel is not null || IsRepeatCancel(action))) continue;
 
             var actionState = new ActionState
             {
                 ActionId = action.ActionId,
-                ActionType = action.ActionType,
+                ActionType = normalizedActionType == InstantActionType.CancelOrder ? normalizedActionType : action.ActionType,
                 ActionStatus = "RUNNING"
             };
             _currentState.ActionStates.Add(actionState);
 
             try
             {
-                var normalizedActionType = NormalizeInstantActionType(action.ActionType);
                 switch (normalizedActionType)
                 {
                     case InstantActionType.StartPause:
-                        // Movement pause only — never cancel pick/drop action tokens.
+                        // Pause chỉ dừng chuyển động, giữ token pick/drop.
                         _pauseLatched = true;
                         _currentState.Paused = true;
-                        _isMoving = false;
-                        _currentSpeed = 0.0;
-                        _currentState.Driving = false;
-                        ZeroStoppedVelocities();
-                        StopVisualizationTimer();
-                        _logger.LogInformation("AGV {SerialNumber} PAUSED via instant action", _config.SerialNumber);
+                        PauseMovement();
                         actionState.ActionStatus = "FINISHED";
                         break;
 
                     case InstantActionType.StopPause:
                         _pauseLatched = false;
                         _currentState.Paused = false;
-                        _logger.LogInformation("AGV {SerialNumber} RESUMED via instant action", _config.SerialNumber);
-                        // Station pick/drop continues independently while paused. After resume:
-                        // - if a navigation hop is already active, re-enable movement;
-                        // - otherwise advance to the next released node (pause may have deferred it).
-                        if (_currentOrder != null &&
-                            _currentNodeIndex >= 0 &&
-                            !HasRunningNodeLoadAction())
-                        {
-                            if (_isMoving ||
-                                (_currentNodeIndex < _currentOrder.Nodes.Count &&
-                                 Math.Abs(_targetX - _currentX) + Math.Abs(_targetY - _currentY) > _movementConfig.Tolerance))
-                            {
-                                _isMoving = true;
-                                _currentState.Driving = true;
-                                StartVisualizationTimer();
-                            }
-                            else
-                            {
-                                await ExecuteNextNodeAsync();
-                            }
-                        }
+                        await TryResumeMovementAsync();
                         actionState.ActionStatus = "FINISHED";
                         break;
 
                     case InstantActionType.CancelOrder:
-                        actionState.ActionStatus = "FINISHED";
-                        actionState.ResultDescription = "Order cancelled";
-                        ResetStateForCancelledOrder(actionState);
-                        _logger.LogInformation("AGV {SerialNumber} order CANCELLED via instant action", _config.SerialNumber);
+                        // Nếu xe còn đang chạy, tick tới node sẽ kết thúc cancel trước khi chạy action của node.
+                        if (!_config.CancelOrder.StopAtNextNode || !_isMoving || _currentOrder is null) FinishCancel(actionState);
                         break;
 
                     case InstantActionType.StartCharging:
                         _isCharging = true;
                         _currentState.BatteryState.Charging = true;
                         _currentState.OperatingMode = "AUTOMATIC";
-                        // Restart the battery clock so the first charging tick credits only the time
-                        // actually spent charging, not the whole interval since the previous tick.
-                        _lastIdleDrainTime = DateTime.UtcNow;
-                        _logger.LogInformation("AGV {SerialNumber} started CHARGING (battery: {Level:F1}%)",
-                            _config.SerialNumber, _batteryLevel);
+                        // Chỉ tính thời gian sạc từ khi nhận lệnh.
+                        _lastIdleDrainTime = _timeProvider.GetUtcNow().UtcDateTime;
                         actionState.ActionStatus = "FINISHED";
                         break;
 
@@ -818,6 +523,12 @@ public partial class VirtualAgv
 
                         var initializedMapId = GetActionParameterText(action, "mapId")!;
                         var initializedLastNodeId = GetActionParameterText(action, "lastNodeId");
+                        if (PendingCancel is { } pending)
+                        {
+                            FinishCancel(pending);
+                            _currentState.ActionStates.Add(actionState);
+                        }
+                        else if (_currentOrder != null) ClearEdgeActions(_currentOrder);
                         ApplyInitializedPositionInternal(
                             initializedX,
                             initializedY,
@@ -831,10 +542,10 @@ public partial class VirtualAgv
                     case InstantActionType.Pick:
                     case InstantActionType.Lift:
                         _hasLoad = true;
-                        var loadIdPick = GetActionParameterString(action, "loadId") ?? $"LOAD_{DateTime.UtcNow.Ticks}";
+                        var loadIdPick = GetActionParameterString(action, "loadId") ?? $"LOAD_{_timeProvider.GetUtcNow().UtcDateTime.Ticks}";
                         if (GetActionParameterBool(action, "simLoadMismatch"))
                         {
-                            loadIdPick = $"MISMATCH_{DateTime.UtcNow.Ticks}";
+                            loadIdPick = $"MISMATCH_{_timeProvider.GetUtcNow().UtcDateTime.Ticks}";
                         }
                         _currentState.Loads.Add(new Load
                         {
@@ -843,7 +554,6 @@ public partial class VirtualAgv
                             LoadPosition = GetActionParameterString(action, "loadPosition") ?? "center",
                             Weight = 100.0
                         });
-                        _logger.LogInformation("AGV {SerialNumber} picked up load {LoadId} via instant action", _config.SerialNumber, loadIdPick);
                         actionState.ActionStatus = "FINISHED";
                         break;
 
@@ -851,20 +561,16 @@ public partial class VirtualAgv
                     case InstantActionType.Lower:
                         _hasLoad = false;
                         var loadIdDrop = GetActionParameterString(action, "loadId");
-                        if (!string.IsNullOrEmpty(loadIdDrop))
-                        {
-                            _currentState.Loads.RemoveAll(l => l.LoadId == loadIdDrop);
-                        }
+                        if (!string.IsNullOrEmpty(loadIdDrop)) _currentState.Loads.RemoveAll(l => l.LoadId == loadIdDrop);
                         else
                         {
                             _currentState.Loads.Clear();
                         }
-                        _logger.LogInformation("AGV {SerialNumber} dropped load(s) via instant action", _config.SerialNumber);
                         actionState.ActionStatus = "FINISHED";
                         break;
 
                     default:
-                        _logger.LogWarning("AGV {SerialNumber} unknown instant action type: {ActionType}",
+                        _logger.LogWarning("{Serial} rejected unknown action {ActionType}",
                             _config.SerialNumber, action.ActionType);
                         actionState.ActionStatus = "FAILED";
                         actionState.ResultDescription = $"Unsupported instant action type '{action.ActionType}'";
@@ -875,7 +581,7 @@ public partial class VirtualAgv
             {
                 actionState.ActionStatus = "FAILED";
                 actionState.ResultDescription = ex.Message;
-                _logger.LogError(ex, "AGV {SerialNumber} failed instant action {ActionType}", _config.SerialNumber, action.ActionType);
+                _logger.LogError(ex, "{Serial} failed instant action {ActionType}", _config.SerialNumber, action.ActionType);
             }
         }
 
@@ -906,10 +612,7 @@ public partial class VirtualAgv
             _ => null
         };
 
-        if (!parsed.HasValue || !double.IsFinite(parsed.Value))
-        {
-            return false;
-        }
+        if (!parsed.HasValue || !double.IsFinite(parsed.Value)) return false;
 
         value = parsed.Value;
         return true;
@@ -944,8 +647,7 @@ public partial class VirtualAgv
 
     private static string NormalizeInstantActionType(string? actionType)
     {
-        if (string.IsNullOrWhiteSpace(actionType))
-            return string.Empty;
+        if (string.IsNullOrWhiteSpace(actionType)) return string.Empty;
 
         var trimmed = actionType.Trim();
         if (trimmed.Equals("pause", StringComparison.OrdinalIgnoreCase)) return InstantActionType.StartPause;
@@ -965,52 +667,113 @@ public partial class VirtualAgv
         return trimmed;
     }
 
-    private void ResetStateForCancelledOrder(ActionState cancelActionState)
+    private ActionState? PendingCancel => _config.CancelOrder.StopAtNextNode
+        ? _currentState.ActionStates.FirstOrDefault(a => a.ActionStatus == "RUNNING" &&
+            string.Equals(a.ActionType, InstantActionType.CancelOrder, StringComparison.OrdinalIgnoreCase))
+        : null;
+
+    // MQTT có thể giao lại cùng cancel sau khi xe đã dừng. Giữ nguyên bằng chứng lần hủy đầu tiên.
+    private bool IsRepeatCancel(VdaAction action)
+        => _currentOrder is null && _currentState.ActionStates.Any(a => a.ActionStatus == "FINISHED" &&
+            a.ActionId == action.ActionId && string.Equals(a.ActionType, InstantActionType.CancelOrder, StringComparison.OrdinalIgnoreCase));
+
+    private bool CanReportEdgeActions => _config.CancelOrder.EdgeActions != EdgeActionOnCancel.Clear;
+
+    private static HashSet<string> GetEdgeActionIds(Vda5050Order order)
+        => order.Edges.SelectMany(e => e.Actions).Select(a => a.ActionId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private void ClearEdgeActions(Vda5050Order order)
     {
-        ClearMissionState();
-        _currentState.ActionStates.Add(cancelActionState);
+        if (!CanReportEdgeActions) return;
+        var ids = GetEdgeActionIds(order);
+        _currentState.ActionStates.RemoveAll(a => ids.Contains(a.ActionId));
     }
 
-    /// <summary>
-    /// Forget current mission (orderId, nodes, edges, pick/action states, movement).
-    /// Used by cancelOrder and when switching to MANUAL.
-    /// </summary>
+    private Edge? GetCurrentEdge()
+    {
+        if (_currentOrder == null || _currentNodeIndex <= 0 || _currentNodeIndex >= _currentOrder.Nodes.Count) return null;
+        return FindOrderEdge(_currentOrder.Nodes[_currentNodeIndex - 1], _currentOrder.Nodes[_currentNodeIndex]);
+    }
+
+    // Khi nối tuyến, ACS có thể thay actionId trên đoạn chưa đi.
+    private void SetEdgeActionStates(Vda5050Order? previousOrder = null)
+    {
+        if (!CanReportEdgeActions || _currentOrder is null) return;
+        if (previousOrder != null) ClearEdgeActions(previousOrder);
+
+        var current = GetCurrentEdge();
+        var completed = _currentNodeIndex >= _currentOrder.Nodes.Count;
+        foreach (var edge in _currentOrder.Edges)
+        {
+            if (!edge.Released || edge.Actions.Count == 0) continue;
+            var status = completed || edge.SequenceId < current?.SequenceId ? "FINISHED" : "WAITING";
+            if (edge == current) status = _isMoving || _currentState.Paused ? "RUNNING" : "FINISHED";
+            SetEdgeActions(edge, status);
+        }
+    }
+
+    // Chỉ báo trạng thái mô phỏng, không điều khiển cảm biến.
+    private void SetEdgeActions(Edge? edge, string status)
+    {
+        if (!CanReportEdgeActions || edge is not { Released: true }) return;
+        foreach (var action in edge.Actions) UpsertActionState(action, status);
+    }
+
+    private void FinishEdgeActions()
+    {
+        if (CanReportEdgeActions) SetEdgeActions(GetCurrentEdge(), "FINISHED");
+    }
+
+    private void FinishCancel(ActionState cancel)
+    {
+        var order = _currentOrder;
+        var options = _config.CancelOrder;
+        var edgeActions = new List<ActionState>();
+        if (CanReportEdgeActions && order != null)
+        {
+            var ids = GetEdgeActionIds(order);
+            foreach (var action in _currentState.ActionStates)
+            {
+                if (!ids.Contains(action.ActionId) || action.ActionStatus is "FINISHED" or "FAILED") continue;
+                if (options.EdgeActions == EdgeActionOnCancel.Fail) action.ActionStatus = "FAILED";
+                edgeActions.Add(action);
+            }
+        }
+
+        ClearMissionState();
+        if (options.KeepOrderId && order != null)
+        {
+            _currentState.OrderId = order.OrderId;
+            _currentState.OrderUpdateId = order.OrderUpdateId;
+        }
+        cancel.ActionStatus = "FINISHED";
+        cancel.ResultDescription = "Order cancelled";
+        _currentState.ActionStates.AddRange(edgeActions);
+        _currentState.ActionStates.Add(cancel);
+    }
+
+    // Giữ vị trí và LastNodeId để xe báo đúng điểm dừng khi kết nối lại.
     private void ClearMissionState()
     {
-        _currentOrder = null;
+        ClearNavigation();
         _currentState.OrderId = "";
         _currentState.OrderUpdateId = 0;
-        _currentNodeIndex = -1;
-        _isMoving = false;
-        _isRotating = false;
-        _isReversing = false;
-        _currentSpeed = 0.0;
-        _arrivalTheta = null;
-        _targetTheta = _currentTheta;
-        _currentMovementBlocker = null;
-        _activeTrajectoryPoints = null;
-        _currentTrajectorySegmentIndex = 0;
-        _prevNodeId = string.Empty;
-        _currentEdgeMaxSpeed = 0.0;
         _pauseLatched = false;
-
-        _currentState.Driving = false;
         _currentState.Paused = false;
-        _currentState.NewBaseRequest = false;
-        _currentState.NodeStates.Clear();
-        _currentState.EdgeStates.Clear();
         _currentState.ActionStates.Clear();
-        _currentState.Velocity!.Vx = 0;
-        _currentState.Velocity.Vy = 0;
-        _currentState.Velocity.Omega = 0;
-
-        _currentVisualization.Velocity!.Vx = 0;
-        _currentVisualization.Velocity.Vy = 0;
-        _currentVisualization.Velocity.Omega = 0;
-
-        StopVisualizationTimer();
         _actionCts?.Cancel();
         _actionCts = null;
+    }
+
+    private void ClearNavigation()
+    {
+        StopMovement();
+        _currentOrder = null;
+        _currentNodeIndex = -1;
+        _prevNodeId = string.Empty;
+        _currentState.NodeStates.Clear();
+        _currentState.EdgeStates.Clear();
+        _currentState.NewBaseRequest = false;
     }
 
     private bool IsManualOperatingMode() =>
@@ -1019,26 +782,12 @@ public partial class VirtualAgv
     private async Task<bool> SetOperatingModeInternalAsync(string mode)
     {
         var normalized = NormalizeOperatingMode(mode);
-        if (string.Equals(_currentState.OperatingMode, normalized, StringComparison.OrdinalIgnoreCase))
-            return true;
+        if (string.Equals(_currentState.OperatingMode, normalized, StringComparison.OrdinalIgnoreCase)) return true;
 
         _currentState.OperatingMode = normalized;
 
-        if (string.Equals(normalized, "MANUAL", StringComparison.OrdinalIgnoreCase))
-        {
-            // Drop remembered mission: nodes, edges, orderId, pick/action states.
-            // Wait for ACS to re-send after returning to AUTOMATIC.
-            ClearMissionState();
-            _logger.LogInformation(
-                "AGV {SerialNumber} switched to MANUAL — cleared order/nodes/edges/actions; waiting for ACS to re-send after AUTOMATIC",
-                _config.SerialNumber);
-        }
-        else
-        {
-            _logger.LogInformation(
-                "AGV {SerialNumber} switched to {Mode} — mission still empty until ACS sends a new order",
-                _config.SerialNumber, normalized);
-        }
+        if (IsManualOperatingMode()) ClearMissionState();
+        _logger.LogInformation("{Serial} switched to {Mode}", _config.SerialNumber, normalized);
 
         await PublishStateAsync(true);
         return true;
@@ -1048,14 +797,12 @@ public partial class VirtualAgv
     {
         _currentState.OrderId = "";
         _currentState.OrderUpdateId = 0;
-        _logger.LogInformation("AGV {SerialNumber} manually cleared OrderId and OrderUpdateId", _config.SerialNumber);
         await PublishStateAsync(true);
     }
 
     private static string NormalizeOperatingMode(string? mode)
     {
-        if (string.IsNullOrWhiteSpace(mode))
-            return "AUTOMATIC";
+        if (string.IsNullOrWhiteSpace(mode)) return "AUTOMATIC";
 
         var trimmed = mode.Trim();
         if (trimmed.Equals("MANUAL", StringComparison.OrdinalIgnoreCase)) return "MANUAL";
@@ -1067,23 +814,17 @@ public partial class VirtualAgv
 
     private async Task TryResumeMovementAsync()
     {
-        if (_currentOrder != null &&
-            _currentNodeIndex >= 0 &&
-            !HasRunningNodeLoadAction())
+        if (_currentOrder is null || _currentNodeIndex < 0 || HasRunningNodeLoadAction()) return;
+        if (_pauseLatched || _currentState.Paused || _currentState.Errors.Count > 0) return;
+        if (_currentState.SafetyState?.EStop is not (null or "NONE")) return;
+        var distance = Math.Abs(_targetX - _currentX) + Math.Abs(_targetY - _currentY);
+        if (_isMoving || PendingCancel is not null || (_currentNodeIndex < _currentOrder.Nodes.Count && distance > _movementConfig.Tolerance))
         {
-            if (_isMoving ||
-                (_currentNodeIndex < _currentOrder.Nodes.Count &&
-                 Math.Abs(_targetX - _currentX) + Math.Abs(_targetY - _currentY) > _movementConfig.Tolerance))
-            {
-                _isMoving = true;
-                _currentState.Driving = true;
-                StartVisualizationTimer();
-                _logger.LogInformation("AGV {SerialNumber} resumed movement", _config.SerialNumber);
-            }
-            else
-            {
-                await ExecuteNextNodeAsync();
-            }
+            _isMoving = true;
+            _currentState.Driving = true;
+            StartVisualizationTimer();
+            return;
         }
+        await ExecuteNextNodeAsync();
     }
 }

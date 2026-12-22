@@ -1,12 +1,9 @@
 using ACS.Simulator.API.Core.Models;
 using Microsoft.Extensions.Logging;
-using System.Threading.Channels;
 
 namespace ACS.Simulator.API.Core.Services;
 
-/// <summary>
-/// VirtualAgv — Lifecycle: startup, shutdown, actor event loop, command dispatch, visualization timers.
-/// </summary>
+/// <summary>Quản lý vòng đời xe và xử lý tuần tự các lệnh trong hàng đợi.</summary>
 public partial class VirtualAgv
 {
     public async Task StartAsync()
@@ -15,9 +12,7 @@ public partial class VirtualAgv
         _isRunning = true;
         _loopCts = new CancellationTokenSource();
 
-        // Timers only enqueue commands — no direct state mutation.
-        // While an action hold is blocking the event loop, the hold loop publishes state itself;
-        // skip enqueueing so a long hold does not flood the channel.
+        // Khi action bị giữ, vòng chờ tự gửi state để tránh tích lũy tick.
         _statePublishTimer = new Timer(
             _ => { if (!_actionHoldBlocking) _commandChannel.Writer.TryWrite(new StatePublishTickCmd(false)); },
             null,
@@ -30,11 +25,9 @@ public partial class VirtualAgv
             TimeSpan.FromMilliseconds(_movementConfig.MovementUpdateInterval),
             TimeSpan.FromMilliseconds(_movementConfig.MovementUpdateInterval));
 
-        // Single event loop — all state mutations happen here, eliminating races
         _eventLoopTask = Task.Run(() => RunEventLoopAsync(_loopCts.Token));
 
-        _logger.LogInformation("AGV {SerialNumber} started (actor-loop) - State: {StatePeriod}ms, Movement: {MovementPeriod}ms",
-            _config.SerialNumber, _statePublishConfig.PeriodicInterval, _movementConfig.MovementUpdateInterval);
+        _logger.LogInformation("{Serial} started", _config.SerialNumber);
         await Task.CompletedTask;
     }
 
@@ -52,20 +45,16 @@ public partial class VirtualAgv
             try { await reconnectTask.WaitAsync(TimeSpan.FromSeconds(2)); }
             catch (TimeoutException)
             {
-                _logger.LogWarning("AGV {SerialNumber} reconnect task did not stop in 2s", _config.SerialNumber);
+                _logger.LogWarning("{Serial} could not stop reconnecting within 2s", _config.SerialNumber);
             }
             catch (OperationCanceledException) { }
         }
 
         await DisconnectAsync();
 
-        // Stop timers first — no more commands will be enqueued
-        _statePublishTimer?.Dispose(); _statePublishTimer = null;
-        _movementTimer?.Dispose();     _movementTimer = null;
-        _manualPositionTimer?.Dispose(); _manualPositionTimer = null;
-        StopVisualizationTimer();
+        StopTimers();
 
-        // Complete channel so the event loop exits after draining remaining commands
+        // Đóng đầu ghi sau khi dừng timer để xử lý nốt lệnh đang chờ.
         _commandChannel.Writer.TryComplete();
 
         if (_eventLoopTask != null)
@@ -73,73 +62,45 @@ public partial class VirtualAgv
             try { await _eventLoopTask.WaitAsync(TimeSpan.FromSeconds(5)); }
             catch (TimeoutException)
             {
-                _logger.LogWarning("AGV {SerialNumber} event loop did not stop in 5s — cancelling", _config.SerialNumber);
+                _logger.LogWarning("{Serial} cancelled the event loop after 5s", _config.SerialNumber);
                 _loopCts?.Cancel();
             }
             catch (OperationCanceledException) { }
         }
 
-        _loopCts?.Dispose(); _loopCts = null;
-        _disconnectCts?.Dispose(); _disconnectCts = null;
+        _loopCts?.Dispose();
+        _loopCts = null;
+        _disconnectCts?.Dispose();
+        _disconnectCts = null;
         _disconnectTask = null;
         _eventLoopTask = null;
 
-        ResetRuntimeStateOnStop();
+        var actionCts = _actionCts;
+        ClearMissionState();
+        actionCts?.Dispose();
+        _actionHoldBlocking = false;
 
-        // Channel cũ đã TryComplete — tạo lại để lần Start sau không chết event loop ngay.
+        // Lần khởi động sau cần kênh mới vì kênh cũ đã đóng.
         _commandChannel = CreateCommandChannel();
-        _logger.LogInformation("AGV {SerialNumber} stopped", _config.SerialNumber);
+        _logger.LogInformation("{Serial} stopped", _config.SerialNumber);
     }
 
-    /// <summary>Reset movement/order về trạng thái parked — xe start lại không tự chạy order cũ.</summary>
-    private void ResetRuntimeStateOnStop()
+    private void StopTimers()
     {
-        _isMoving = false;
-        _isRotating = false;
-        _isReversing = false;
-        _currentSpeed = 0.0;
-        _currentEdgeMaxSpeed = 0.0;
-        _arrivalTheta = null;
-        _activeTrajectoryPoints = null;
-        _currentTrajectorySegmentIndex = 0;
-        _currentNodeIndex = -1;
-        _currentOrder = null;
-        _pauseLatched = false;
-        _currentMovementBlocker = null;
-        _actionHoldBlocking = false;
-        _actionCts?.Dispose();
-        _actionCts = null;
-
-        _currentState.Driving = false;
-        _currentState.Paused = false;
-        _currentState.NewBaseRequest = false;
-        _currentState.OrderId = string.Empty;
-        _currentState.OrderUpdateId = 0;
-        _currentState.ActionStates.Clear();
-        _currentState.NodeStates.Clear();
-        _currentState.EdgeStates.Clear();
-        if (_currentState.Velocity != null)
-        {
-            _currentState.Velocity.Vx = 0;
-            _currentState.Velocity.Vy = 0;
-            _currentState.Velocity.Omega = 0;
-        }
-        if (_currentVisualization.Velocity != null)
-        {
-            _currentVisualization.Velocity.Vx = 0;
-            _currentVisualization.Velocity.Vy = 0;
-            _currentVisualization.Velocity.Omega = 0;
-        }
+        _statePublishTimer?.Dispose();
+        _statePublishTimer = null;
+        _movementTimer?.Dispose();
+        _movementTimer = null;
+        _manualPositionTimer?.Dispose();
+        _manualPositionTimer = null;
+        StopVisualizationTimer();
     }
 
     public void Dispose()
     {
         if (_disposed) return;
 
-        _statePublishTimer?.Dispose();
-        _movementTimer?.Dispose();
-        _manualPositionTimer?.Dispose();
-        StopVisualizationTimer();
+        StopTimers();
         _loopCts?.Cancel();
         _loopCts?.Dispose();
         _actionCts?.Cancel();
@@ -153,11 +114,8 @@ public partial class VirtualAgv
         GC.SuppressFinalize(this);
     }
 
-    // ── Actor Event Loop ──────────────────────────────────────────────────
-
     private async Task RunEventLoopAsync(CancellationToken ct)
     {
-        _logger.LogInformation("AGV {SerialNumber} event loop started", _config.SerialNumber);
         try
         {
             await foreach (var cmd in _commandChannel.Reader.ReadAllAsync(ct))
@@ -172,20 +130,16 @@ public partial class VirtualAgv
                 }
                 catch (OperationCanceledException)
                 {
-                    // Action was cancelled by a new order — normal, continue loop
+                    // Lệnh mới đã hủy action cũ, vòng lặp tiếp tục nhận lệnh.
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "AGV {SerialNumber} event loop error on {Cmd}",
+                    _logger.LogError(ex, "{Serial} could not process {Cmd}",
                         _config.SerialNumber, cmd.GetType().Name);
                 }
             }
         }
-        catch (OperationCanceledException) { /* shutdown */ }
-        finally
-        {
-            _logger.LogInformation("AGV {SerialNumber} event loop stopped", _config.SerialNumber);
-        }
+        catch (OperationCanceledException) { }
     }
 
     private async Task DispatchCommandAsync(AgvCommand cmd)
@@ -205,30 +159,11 @@ public partial class VirtualAgv
                 break;
 
             case ProcessOrderCmd o:
-                // MANUAL: forget prior mission and wait for ACS to re-send after returning to AUTOMATIC.
-                if (IsManualOperatingMode())
-                {
-                    _logger.LogInformation(
-                        "AGV {SerialNumber} ignored order while operatingMode=MANUAL: orderId={OrderId}, updateId={UpdateId}",
-                        _config.SerialNumber, o.Order.OrderId, o.Order.OrderUpdateId);
-                    break;
-                }
-
-                // ProcessOrderAsync owns action CTS create/replace for the new order.
-                await ProcessOrderAsync(o.Order);
+                if (!IsManualOperatingMode()) await ProcessOrderAsync(o.Order);
                 break;
 
             case ProcessInstantActionsCmd ia:
-                if (IsManualOperatingMode())
-                {
-                    // Still allow cancelOrder / pause-style control in MANUAL; navigation orders stay blocked above.
-                    _logger.LogInformation(
-                        "AGV {SerialNumber} processing instantActions while operatingMode=MANUAL ({Count} action(s))",
-                        _config.SerialNumber, ia.Actions.Actions?.Count ?? 0);
-                }
-
-                // Do not dispose/replace the order action CTS here. startPause/stopPause must not
-                // own the pick/drop token; cancelOrder cancels via MQTT + ClearMissionState.
+                // MANUAL vẫn nhận lệnh điều khiển tức thời.
                 await ProcessInstantActionsAsync(ia.Actions);
                 break;
 
@@ -250,21 +185,14 @@ public partial class VirtualAgv
 
             case SetBatteryChargeCmd bc:
                 ApplyBatteryChargeHours(bc.FullChargeHours);
-                _logger.LogInformation(
-                    "AGV {SerialNumber} battery charge time updated: {Hours:F3}h (rate {Rate:F4}%/min)",
-                    _config.SerialNumber, _batteryConfig.FullChargeHours, _batteryConfig.ChargeRatePerMinute);
                 break;
 
             case SetBatteryDrainCmd bd:
                 ApplyBatteryDrainHours(bd.ContinuousOperatingHours);
-                _logger.LogInformation(
-                    "AGV {SerialNumber} battery runtime updated: {Hours:F3}h (drain {Rate:F4}%/min)",
-                    _config.SerialNumber, _batteryConfig.ContinuousOperatingHours, _batteryConfig.DrainRateDrivingPerMinute);
                 break;
 
             case SetSpeedCmd s:
                 _movementConfig.MaxSpeed = s.Speed;
-                _logger.LogInformation("AGV {SerialNumber} speed updated to {Speed} m/s", _config.SerialNumber, s.Speed);
                 break;
 
             case SetMotionConfigCmd m:
@@ -273,9 +201,6 @@ public partial class VirtualAgv
                 _movementConfig.Deceleration = m.Deceleration;
                 // Kẹp tốc hiện tại nếu đang chạy nhanh hơn trần mới.
                 if (_currentSpeed > m.MaxSpeed) _currentSpeed = m.MaxSpeed;
-                _logger.LogInformation(
-                    "AGV {SerialNumber} motion config updated: maxSpeed={MaxSpeed} m/s, accel={Accel} m/s², decel={Decel} m/s²",
-                    _config.SerialNumber, m.MaxSpeed, m.Acceleration, m.Deceleration);
                 break;
 
             case SetActionsConfigCmd ac:
@@ -283,9 +208,6 @@ public partial class VirtualAgv
                 _actionsConfig.LowerDurationMs = ac.LowerDurationMs;
                 _actionsConfig.GenericActionDurationMs = ac.GenericActionDurationMs;
                 _actionsConfig.LoadStateDelayMs = ac.LoadStateDelayMs;
-                _logger.LogInformation(
-                    "AGV {SerialNumber} actions config updated: lift={Lift}ms, lower={Lower}ms, generic={Generic}ms, loadDelay={Delay}ms",
-                    _config.SerialNumber, ac.LiftDurationMs, ac.LowerDurationMs, ac.GenericActionDurationMs, ac.LoadStateDelayMs);
                 break;
 
             case AddErrorCmd a:
@@ -295,14 +217,9 @@ public partial class VirtualAgv
                     ErrorLevel = a.ErrorLevel,
                     ErrorDescription = a.Description
                 });
-                _isMoving = false;
                 _isRotating = false;
-                _currentSpeed = 0.0;
-                _currentState.Driving = false;
-                ZeroStoppedVelocities();
-                StopVisualizationTimer();
-                _logger.LogWarning("AGV {SerialNumber} error added: {Type} [{Level}] -> Stopped movement",
-                    _config.SerialNumber, a.ErrorType, a.ErrorLevel);
+                PauseMovement();
+                _logger.LogWarning("{Serial} stopped due to {Type} ({Level})", _config.SerialNumber, a.ErrorType, a.ErrorLevel);
                 await PublishStateAsync(true);
                 break;
 
@@ -314,11 +231,7 @@ public partial class VirtualAgv
                     _currentState.SafetyState.FieldViolation = false;
                     _currentState.Paused = false;
                     _pauseLatched = false;
-                    if (_currentState.AgvPosition != null)
-                    {
-                        _currentState.AgvPosition.PositionInitialized = true;
-                        _currentState.AgvPosition.LocalizationScore = 1.0;
-                    }
+                    RestorePosition();
                 }
                 else
                 {
@@ -333,25 +246,11 @@ public partial class VirtualAgv
                         _currentState.Paused = false;
                     }
 
-                    if (c.ErrorType.Equals("localization", StringComparison.OrdinalIgnoreCase) ||
-                        c.ErrorType.Equals("LOCALIZATION_LOST", StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (_currentState.AgvPosition != null)
-                        {
-                            _currentState.AgvPosition.PositionInitialized = true;
-                            _currentState.AgvPosition.LocalizationScore = 1.0;
-                        }
-                    }
+                    if (IsLocalizationError(c.ErrorType)) RestorePosition();
                 }
 
-                _logger.LogInformation("AGV {SerialNumber} error cleared: {Type} (Reset EStop to NONE, fieldViolation=false)",
-                    _config.SerialNumber, c.ErrorType ?? "ALL");
                 await PublishStateAsync(true);
-
-                if (_currentState.Errors.Count == 0 && !_pauseLatched && !_currentState.Paused && (_currentState.SafetyState?.EStop ?? "NONE") == "NONE")
-                {
-                    await TryResumeMovementAsync();
-                }
+                await TryResumeMovementAsync();
                 break;
 
             case InjectErrorTemplateCmd it:
@@ -370,8 +269,6 @@ public partial class VirtualAgv
                 var clearedLoads = _currentState.Loads.Count;
                 _currentState.Loads.Clear();
                 _hasLoad = false;
-                _logger.LogInformation("AGV {SerialNumber} cleared {LoadCount} load(s) from state",
-                    _config.SerialNumber, clearedLoads);
                 await PublishStateAsync(true);
                 c.Completion.TrySetResult(clearedLoads);
                 break;
@@ -384,31 +281,15 @@ public partial class VirtualAgv
                 _currentState.Errors.RemoveAll(e =>
                     e.ErrorType.Equals("safety", StringComparison.OrdinalIgnoreCase) ||
                     e.ErrorType.Equals("EMERGENCY_STOP", StringComparison.OrdinalIgnoreCase));
-                _logger.LogInformation("AGV {SerialNumber} emergency stop cleared", _config.SerialNumber);
                 await PublishStateAsync(true);
-
-                if (_currentState.Errors.Count == 0 && !_pauseLatched)
-                {
-                    await TryResumeMovementAsync();
-                }
+                await TryResumeMovementAsync();
                 break;
 
             case RestoreLocalizationCmd:
-                if (_currentState.AgvPosition != null)
-                {
-                    _currentState.AgvPosition.PositionInitialized = true;
-                    _currentState.AgvPosition.LocalizationScore = 1.0;
-                }
-                _currentState.Errors.RemoveAll(e =>
-                    e.ErrorType.Equals("localization", StringComparison.OrdinalIgnoreCase) ||
-                    e.ErrorType.Equals("LOCALIZATION_LOST", StringComparison.OrdinalIgnoreCase));
-                _logger.LogInformation("AGV {SerialNumber} localization restored", _config.SerialNumber);
+                RestorePosition();
+                _currentState.Errors.RemoveAll(e => IsLocalizationError(e.ErrorType));
                 await PublishStateAsync(true);
-
-                if (_currentState.Errors.Count == 0 && !_pauseLatched && !_currentState.Paused)
-                {
-                    await TryResumeMovementAsync();
-                }
+                await TryResumeMovementAsync();
                 break;
 
             case ManualPositionStopCmd:
@@ -417,45 +298,37 @@ public partial class VirtualAgv
                 if (!_isMoving)
                 {
                     _currentState.Driving = false;
-                    _currentState.Velocity!.Vx = 0;
-                    _currentState.Velocity.Vy = 0;
-                    _currentState.Velocity.Omega = 0;
-                    _currentVisualization.Velocity!.Vx = 0;
-                    _currentVisualization.Velocity.Vy = 0;
-                    _currentVisualization.Velocity.Omega = 0;
+                    ZeroStoppedVelocities();
                     _lastManualPoseAt = DateTime.MinValue;
                     StopVisualizationTimer();
                 }
-                _logger.LogDebug("AGV {SerialNumber} stopped manual position publishing", _config.SerialNumber);
                 break;
         }
     }
 
-    // ── Visualization Timer Helpers ───────────────────────────────────────
+    private static bool IsLocalizationError(string type) =>
+        type.Equals("localization", StringComparison.OrdinalIgnoreCase) || type.Equals("LOCALIZATION_LOST", StringComparison.OrdinalIgnoreCase);
+
+    private void RestorePosition()
+    {
+        if (_currentState.AgvPosition == null) return;
+        _currentState.AgvPosition.PositionInitialized = true;
+        _currentState.AgvPosition.LocalizationScore = 1.0;
+    }
 
     private void StartVisualizationTimer()
     {
-        if (_visualizationTimer != null)
-            return;
-
-        // Enqueue visualization command — processed by single event loop, no concurrent publish
+        if (_visualizationTimer != null) return;
         _visualizationTimer = new Timer(
             _ => _commandChannel.Writer.TryWrite(VisualizationTickCmd.Instance),
             null,
             TimeSpan.FromMilliseconds(_movementConfig.VisualizationPublishInterval),
             TimeSpan.FromMilliseconds(_movementConfig.VisualizationPublishInterval));
-
-        _logger.LogDebug("AGV {SerialNumber} started visualization timer ({Interval}ms)",
-            _config.SerialNumber, _movementConfig.VisualizationPublishInterval);
     }
 
     private void StopVisualizationTimer()
     {
-        if (_visualizationTimer != null)
-        {
-            _visualizationTimer.Dispose();
-            _visualizationTimer = null;
-            _logger.LogDebug("AGV {SerialNumber} stopped visualization timer", _config.SerialNumber);
-        }
+        _visualizationTimer?.Dispose();
+        _visualizationTimer = null;
     }
 }

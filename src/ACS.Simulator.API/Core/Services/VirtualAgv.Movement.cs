@@ -4,34 +4,18 @@ using Microsoft.Extensions.Logging;
 
 namespace ACS.Simulator.API.Core.Services;
 
-/// <summary>
-/// VirtualAgv — Movement physics: update tick, heading configuration, trajectory following,
-/// collision blocking, edge lookup, and angle helpers.
-///
-///   [P1 #1] Battery drain now uses actual tick displacement (prevX/prevY → nextX/nextY)
-///           instead of remaining distance-to-target.
-///   [P1 #2] Phase-1 rotation is skipped entirely when following a curved trajectory;
-///           the AGV rotates gradually via per-segment tangent updates instead.
-/// </summary>
+/// <summary>Mô phỏng chuyển động, phanh và đổi hướng theo từng đoạn đường.</summary>
 public partial class VirtualAgv
 {
     private async Task UpdateMovementAsync()
     {
-        // Honor MQTT-latched startPause, paused state, or any active error
         if (_pauseLatched || _currentState.Paused || _currentState.Errors.Count > 0)
         {
             if (_isMoving || _currentState.Driving)
             {
-                _isMoving = false;
+                if (_pauseLatched) _currentState.Paused = true;
                 _isRotating = false;
-                _currentSpeed = 0.0;
-                _currentState.Driving = false;
-                if (_pauseLatched)
-                {
-                    _currentState.Paused = true;
-                }
-                ZeroStoppedVelocities();
-                StopVisualizationTimer();
+                PauseMovement();
             }
             else
             {
@@ -47,27 +31,19 @@ public partial class VirtualAgv
             return;
         }
 
-        // Safety check: validate _currentOrder and _currentNodeIndex before accessing
         if (_currentOrder == null || _currentOrder.Nodes == null ||
             _currentNodeIndex < 0 || _currentNodeIndex >= _currentOrder.Nodes.Count)
         {
-            _isMoving = false;
-            _isRotating = false;
-            _currentSpeed = 0.0;
-            _currentState.Driving = false;
+            StopMovement();
             return;
         }
 
-        // Calculate distance to target
         double dx = _targetX - _currentX;
         double dy = _targetY - _currentY;
         double distance = Math.Sqrt(dx * dx + dy * dy);
-        double rotationTolerance = 0.05; // ~3 degrees tolerance
+        double rotationTolerance = 0.05; // khoảng 3°
 
-        // Arrival check FIRST: when the AGV is already within tolerance of the target node,
-        // stay on that node and finish any required in-place rotation before completing it.
-        // Node trung gian (không action, không yêu cầu xoay tại chỗ, hướng đi tiếp gần thẳng)
-        // được bay qua — giữ nguyên _currentSpeed để không tăng/giảm tốc giữa các node.
+        // Giữ hướng và tốc độ khi đi qua node thẳng không có action.
         if (distance < _movementConfig.Tolerance)
         {
             _currentX = _targetX;
@@ -78,22 +54,12 @@ public partial class VirtualAgv
             var reportedNodeId = ToReportedNodeId(currentNode.NodeId);
             if (_config.IsLineGuided && reportedNodeId is null)
             {
-                _isMoving = false;
-                _isRotating = false;
-                _isReversing = false;
-                _arrivalTheta = null;
-                _currentState.Driving = false;
-                ZeroStoppedVelocities();
-                StopVisualizationTimer();
+                StopMovement();
                 await PublishStateAsync(true);
                 return;
             }
 
-            // Bay qua node trung gian: không dừng, không zero tốc độ, không publish stop.
-            if (TrySetupFlyThrough(currentNode, reportedNodeId, rotationTolerance))
-            {
-                return;
-            }
+            var cancel = PendingCancel;
             _currentState.LastNodeId = reportedNodeId ?? string.Empty;
             _currentState.LastNodeSequenceId = currentNode.SequenceId;
             _currentState.DistanceSinceLastNode = 0;
@@ -103,20 +69,19 @@ public partial class VirtualAgv
             _currentVisualization.AgvPosition!.X = _currentX;
             _currentVisualization.AgvPosition.Y = _currentY;
 
-            if (TryContinueInPlaceArrivalRotation(currentNode, rotationTolerance))
+            // Chốt vị trí trước khi xóa tuyến để ACS nhận đúng node dừng trong gói FINISHED.
+            if (cancel is not null)
             {
+                FinishCancel(cancel);
+                await PublishStateAsync(true);
                 return;
             }
+            if (TrySetupFlyThrough(currentNode, rotationTolerance)) return;
+            if (TryContinueInPlaceArrivalRotation(rotationTolerance)) return;
 
-            if (_arrivalTheta.HasValue)
-            {
-                _currentTheta = NormalizeAngle(_arrivalTheta.Value);
-            }
+            if (_arrivalTheta.HasValue) _currentTheta = NormalizeAngle(_arrivalTheta.Value);
 
-            // Transit node (không action, còn node kế tiếp đã released, không pause/error):
-            // giữ Driving=true xuyên suốt để ACS không thấy nháy Chờ -> Đang Chạy,
-            // và bỏ 1 bản tin trung gian (arrival Driving=false) — ExecuteNextNode
-            // sẽ publish 1 lần Driving=true. Cắt ~50% state spam khi chạy nhiều node.
+            // Giữ Driving khi xe đi tiếp qua node trung gian.
             bool hasNodeActions = currentNode.Actions is { Count: > 0 };
             int nextIdx = _currentNodeIndex + 1;
             var nextNode = (_currentOrder != null && nextIdx >= 0 && nextIdx < _currentOrder.Nodes.Count)
@@ -131,21 +96,16 @@ public partial class VirtualAgv
 
             _currentState.AgvPosition.Theta = ToServerTheta(_currentTheta);
             _currentVisualization.AgvPosition.Theta = ToServerTheta(_currentTheta);
-            _currentState.Velocity!.Vx = 0;
-            _currentState.Velocity.Vy = 0;
-            _currentState.Velocity.Omega = 0;
-            _currentVisualization.Velocity!.Vx = 0;
-            _currentVisualization.Velocity.Vy = 0;
-            _currentVisualization.Velocity.Omega = 0;
+            ZeroStoppedVelocities();
             _currentState.Driving = !willStop;
             _isMoving = false;
+            FinishEdgeActions();
             _isRotating = false;
             _isReversing = false;
             _currentSpeed = 0.0;
             _arrivalTheta = null;
             _targetTheta = _currentTheta;
 
-            // Clear active trajectory state on arrival
             _activeTrajectoryPoints = null;
             _currentTrajectorySegmentIndex = 0;
 
@@ -153,15 +113,7 @@ public partial class VirtualAgv
             {
                 StopVisualizationTimer();
 
-                _logger.LogInformation("AGV {SerialNumber} arrived at node {NodeId} ({X}, {Y})",
-                    _config.SerialNumber, currentNode.NodeId, _currentX, _currentY);
-
                 await PublishStateAsync(true);
-            }
-            else
-            {
-                _logger.LogDebug("AGV {SerialNumber} transit node {NodeId} — skip stop publish, keep Driving=true",
-                    _config.SerialNumber, currentNode.NodeId);
             }
 
             await ExecuteNodeActionsAsync(currentNode);
@@ -169,22 +121,17 @@ public partial class VirtualAgv
             return;
         }
 
-        // When following a curve, skip Phase-1 rotation entirely: the AGV's heading is
-        // managed incrementally per-segment via the tangent updates below, preventing the
-        // stop-go oscillation caused by _targetTheta (straight-line heading) fighting the
-        // segment tangent reassignment.
+        // Trên đường cong, xe đổi hướng theo tiếp tuyến từng đoạn.
         bool isFollowingCurve = _activeTrajectoryPoints != null
             && _currentTrajectorySegmentIndex < _activeTrajectoryPoints.Count - 1;
 
-        // Phase 1: align the body heading before translating (only for straight-line moves).
-        // Góc lệch nhỏ (rẽ nhẹ giữa 2 node thẳng hàng) thì vừa chạy vừa nắn lái,
-        // không dừng xoay tại chỗ gây giật. Chỉ xoay tại chỗ khi góc lớn hoặc sắp phải dừng.
+        // Xe chỉ xoay tại chỗ khi lệch hướng lớn hoặc sắp dừng.
         double headingTarget = _targetTheta;
         double angleDiff = NormalizeAngle(headingTarget - _currentTheta);
 
         // Nhìn trước tới điểm dừng thật sự (node có action / node cuối / rẽ gấp),
         // không phanh về 0 ở node trung gian bay qua.
-        double distanceToStop = ComputeDistanceToNextStop(distance);
+        double distanceToStop = PendingCancel is null ? ComputeDistanceToNextStop(distance) : distance;
 
         const double steerWhileMovingLimit = 0.6; // ~34°: nhỏ hơn thì vừa chạy vừa nắn
         bool needInPlaceRotation = !isFollowingCurve
@@ -196,15 +143,12 @@ public partial class VirtualAgv
             _isRotating = true;
             _currentSpeed = 0.0;
 
-            // Ensure linear velocity is zero during rotation to prevent sliding
             _currentState.Velocity!.Vx = 0;
             _currentState.Velocity.Vy = 0;
             _currentVisualization.Velocity!.Vx = 0;
             _currentVisualization.Velocity.Vy = 0;
 
-            // Dynamic fleet safety: stop rotation when front area is blocked.
-            if (IsMovementBlocked(_currentX, _currentY, true))
-                return;
+            if (IsMovementBlocked(_currentX, _currentY, true)) return;
 
             _currentState.Driving = true;
 
@@ -220,19 +164,10 @@ public partial class VirtualAgv
             _currentVisualization.AgvPosition!.Theta = ToServerTheta(_currentTheta);
             _currentVisualization.Velocity!.Omega = _currentState.Velocity.Omega;
 
-            if (DateTime.UtcNow.Millisecond < 200)
-            {
-                _logger.LogDebug("AGV {SerialNumber} rotating... Current: {Current:F2}, Target: {Target:F2}, Diff: {Diff:F2}",
-                    _config.SerialNumber, _currentTheta, headingTarget, angleDiff);
-            }
-
             return;
         }
 
-        // Phase 2: translate toward the target while keeping the chosen heading.
-        // Tốc độ tuân theo hình thang: tăng theo Acceleration, kẹp trần MaxSpeed
-        // (edge cho cao hơn vẫn bị kẹp), phanh theo Deceleration để dừng đúng ĐIỂM DỪNG
-        // (node cuối / node có action / rẽ gấp), không phanh ở node bay qua.
+        // Tăng tốc đến giới hạn của xe và phanh theo khoảng cách còn lại.
         _isRotating = false;
 
         // Vừa chạy vừa nắn lái về heading mục tiêu khi lệch nhỏ.
@@ -271,13 +206,12 @@ public partial class VirtualAgv
             _currentSpeed = Math.Max(targetSpeed, _currentSpeed - decel * dt);
         }
         double fastSpeed = _currentSpeed;
-        double stepDistance = fastSpeed * dt; // metres per tick
+        double stepDistance = fastSpeed * dt;
 
         double nextX, nextY;
 
         if (isFollowingCurve)
         {
-            // Follow curved polyline
             var currentSegEnd = _activeTrajectoryPoints![_currentTrajectorySegmentIndex + 1];
             double segDx = currentSegEnd.X - _currentX;
             double segDy = currentSegEnd.Y - _currentY;
@@ -285,12 +219,10 @@ public partial class VirtualAgv
 
             if (segDist <= stepDistance)
             {
-                // Reached the next segment point — advance to the following segment
                 _currentTrajectorySegmentIndex++;
                 nextX = currentSegEnd.X;
                 nextY = currentSegEnd.Y;
 
-                // Adjust heading towards the new segment direction
                 if (_currentTrajectorySegmentIndex < _activeTrajectoryPoints.Count - 1)
                 {
                     var nextSeg = _activeTrajectoryPoints[_currentTrajectorySegmentIndex + 1];
@@ -304,38 +236,28 @@ public partial class VirtualAgv
                 nextX = _currentX + segDx * ratio;
                 nextY = _currentY + segDy * ratio;
 
-                // Keep heading aligned with current segment tangent
                 _currentTheta = NormalizeAngle(Math.Atan2(segDy, segDx));
                 if (_isReversing) _currentTheta = NormalizeAngle(_currentTheta + Math.PI);
             }
 
-            // Re-eval dx/dy/distance for velocity reporting
             dx = nextX - _currentX;
             dy = nextY - _currentY;
             distance = Math.Sqrt(dx * dx + dy * dy);
         }
         else
         {
-            // Standard straight move
             double ratio = Math.Min(stepDistance / distance, 1.0);
             nextX = _currentX + dx * ratio;
             nextY = _currentY + dy * ratio;
         }
 
-        // Dynamic fleet safety: no coordinate overlap and no moving into blocked front area.
-        if (IsMovementBlocked(nextX, nextY, false))
-            return;
+        if (IsMovementBlocked(nextX, nextY, false)) return;
 
-        // Final latch check: MQTT may have set _pauseLatched after the entry guard.
-        // Do not commit position/velocity once pause is requested.
+        // Kiểm tra lại pause ngay trước khi cập nhật vị trí.
         if (_pauseLatched || _currentState.Paused)
         {
-            _isMoving = false;
-            _currentSpeed = 0.0;
-            _currentState.Driving = false;
             _currentState.Paused = true;
-            ZeroStoppedVelocities();
-            StopVisualizationTimer();
+            PauseMovement();
             return;
         }
 
@@ -349,8 +271,7 @@ public partial class VirtualAgv
         if (_batteryConfig.Enabled && !_isCharging)
         {
             double elapsedMinutes = _movementConfig.MovementUpdateInterval / 60000.0;
-            // Floor applies only when the level is still at/above it — a user-set level already
-            // below AutoDrainFloor stays there and keeps draining instead of jumping back up.
+            // Giữ mức pin thấp do người vận hành đặt thủ công.
             double drainFloor = _batteryLevel >= _batteryConfig.AutoDrainFloor
                 ? _batteryConfig.AutoDrainFloor
                 : 0.0;
@@ -360,7 +281,6 @@ public partial class VirtualAgv
             await CheckBatteryWarningAsync();
         }
 
-        // Update state
         _currentState.AgvPosition!.X = _currentX;
         _currentState.AgvPosition.Y = _currentY;
         _currentState.AgvPosition.Theta = ToServerTheta(_currentTheta);
@@ -368,7 +288,6 @@ public partial class VirtualAgv
         _currentState.Velocity.Vy = distance > 0 ? (dy / distance) * fastSpeed : 0;
         _currentState.DistanceSinceLastNode += stepDistance;
 
-        // Update visualization
         _currentVisualization.AgvPosition!.X = _currentX;
         _currentVisualization.AgvPosition.Y = _currentY;
         _currentVisualization.AgvPosition.Theta = ToServerTheta(_currentTheta);
@@ -376,22 +295,13 @@ public partial class VirtualAgv
         _currentVisualization.Velocity.Vy = _currentState.Velocity.Vy;
     }
 
-    private bool TryContinueInPlaceArrivalRotation(Node currentNode, double rotationTolerance)
+    private bool TryContinueInPlaceArrivalRotation(double rotationTolerance)
     {
-        if (!_arrivalTheta.HasValue)
-        {
-            return false;
-        }
+        if (!_arrivalTheta.HasValue) return false;
 
         var angleDiff = NormalizeAngle(_arrivalTheta.Value - _currentTheta);
-        if (Math.Abs(angleDiff) <= rotationTolerance)
-        {
-            return false;
-        }
+        if (Math.Abs(angleDiff) <= rotationTolerance) return false;
 
-        _currentState.LastNodeId = ToReportedNodeId(currentNode.NodeId) ?? string.Empty;
-        _currentState.LastNodeSequenceId = currentNode.SequenceId;
-        _currentState.DistanceSinceLastNode = 0;
         _currentSpeed = 0.0;
 
         _currentState.Velocity!.Vx = 0;
@@ -399,10 +309,7 @@ public partial class VirtualAgv
         _currentVisualization.Velocity!.Vx = 0;
         _currentVisualization.Velocity.Vy = 0;
 
-        if (IsMovementBlocked(_currentX, _currentY, true))
-        {
-            return true;
-        }
+        if (IsMovementBlocked(_currentX, _currentY, true)) return true;
 
         _targetTheta = NormalizeAngle(_arrivalTheta.Value);
         _isRotating = true;
@@ -424,8 +331,8 @@ public partial class VirtualAgv
 
     private void ConfigureMovementPlan(Node node, Edge? orderEdge)
     {
-        var dx = _targetX - _currentX;
-        var dy = _targetY - _currentY;
+        var dx = node.NodePosition!.X - _currentX;
+        var dy = node.NodePosition.Y - _currentY;
         var travelTheta = NormalizeAngle(Math.Atan2(dy, dx));
         var nodeTheta = node.NodePosition?.Theta.HasValue == true
             ? NormalizeAngle(node.NodePosition!.Theta!.Value)
@@ -505,8 +412,7 @@ public partial class VirtualAgv
 
     private bool IsMovementBlocked(double nextX, double nextY, bool isRotating)
     {
-        if (_movementBlockResolver == null)
-            return false;
+        if (_movementBlockResolver == null) return false;
 
         var blockingAgv = _movementBlockResolver(
             _config.SerialNumber,
@@ -522,7 +428,7 @@ public partial class VirtualAgv
         {
             if (!string.IsNullOrEmpty(_currentMovementBlocker))
             {
-                _logger.LogInformation("AGV {SerialNumber} path clear, resuming movement", _config.SerialNumber);
+                _logger.LogInformation("{Serial} resumed after the path cleared", _config.SerialNumber);
                 _currentMovementBlocker = null;
             }
             return false;
@@ -530,36 +436,16 @@ public partial class VirtualAgv
 
         _currentState.Driving = false;
         _currentSpeed = 0.0;
-        _currentState.Velocity!.Vx = 0;
-        _currentState.Velocity.Vy = 0;
-        _currentState.Velocity.Omega = 0;
-        _currentVisualization.Velocity!.Vx = 0;
-        _currentVisualization.Velocity.Vy = 0;
-        _currentVisualization.Velocity.Omega = 0;
-
-        var now = DateTime.UtcNow;
-        if (_currentMovementBlocker != blockingAgv || now - _lastBlockLogAt > TimeSpan.FromSeconds(2))
-        {
-            _logger.LogWarning("AGV {SerialNumber} movement blocked by AGV {BlockingAgv}",
-                _config.SerialNumber, blockingAgv);
-            _lastBlockLogAt = now;
-        }
-
+        ZeroStoppedVelocities();
+        if (_currentMovementBlocker != blockingAgv)
+            _logger.LogWarning("{Serial} stopped for {BlockingAgv}", _config.SerialNumber, blockingAgv);
         _currentMovementBlocker = blockingAgv;
         return true;
     }
 
-    // ── Edge / Speed helpers ─────────────────────────────────────────────
 
-    /// <summary>
-    /// Bay qua node trung gian: trả về true nếu đã chuyển mục tiêu sang node kế tiếp
-    /// mà KHÔNG dừng (giữ nguyên _currentSpeed). Điều kiện bay qua:
-    /// - còn node tiếp theo, đã released, có vị trí
-    /// - node hiện tại không có action, không yêu cầu xoay tại chỗ (arrivalTheta)
-    /// - không rẽ gấp (góc giữa hướng vào và hướng ra &lt; ~34°), không đảo chiều tiến/lùi
-    /// - không pause/error
-    /// </summary>
-    private bool TrySetupFlyThrough(Node currentNode, string? reportedNodeId, double rotationTolerance)
+    // Đi thẳng qua node trung gian nếu đường tiếp theo cho phép giữ hướng và tốc độ.
+    private bool TrySetupFlyThrough(Node currentNode, double rotationTolerance)
     {
         if (_currentOrder == null) return false;
         if (_pauseLatched || _currentState.Paused || _currentState.Errors.Count > 0) return false;
@@ -569,13 +455,6 @@ public partial class VirtualAgv
         if (nextIndex < 0 || nextIndex >= _currentOrder.Nodes.Count) return false;
         var nextNode = _currentOrder.Nodes[nextIndex];
         if (!nextNode.Released || nextNode.NodePosition == null) return false;
-        if (nextNode.Actions is { Count: > 0 })
-        {
-            // Node kế tiếp có action → vẫn bay qua node hiện tại được, nhưng điểm dừng
-            // là node kế tiếp. Bay qua ở đây vẫn đúng; action sẽ chạy khi tới nơi.
-            // (Không return false ở đây.)
-        }
-
         // Hướng vào (vị trí hiện tại == node hiện tại → dùng đoạn vừa đi qua để ước lượng).
         // Vì đã snap _currentX/_currentY về node, hướng vào = hướng từ prev node tới đây.
         var prevNode = _currentNodeIndex > 0 ? _currentOrder.Nodes[_currentNodeIndex - 1] : null;
@@ -595,86 +474,55 @@ public partial class VirtualAgv
             if (Math.Min(needAtNode, needAtNodeRev) > rotationTolerance * 2) return false;
         }
 
-        // Đảo chiều tiến/lùi giữa 2 chặng → phải dừng.
+        // Kiểm tra hướng chặng sau trước khi quyết định đi qua node.
         bool wasReversing = _isReversing;
-        // Ước lượng reversing cho chặng tiếp theo bằng cùng luật ConfigureMovementPlan.
         var nextEdge = FindOrderEdge(currentNode, nextNode);
+        if (nextEdge == null) return false;
         double savedTarget = _targetTheta;
-        bool savedRev = _isReversing;
         double? savedArrival = _arrivalTheta;
         ConfigureMovementPlan(nextNode, nextEdge);
         bool wouldReverse = _isReversing;
-        // Khôi phục — bên dưới sẽ setup lại đầy đủ.
         _targetTheta = savedTarget;
-        _isReversing = savedRev;
+        _isReversing = wasReversing;
         _arrivalTheta = savedArrival;
         if (wouldReverse != wasReversing) return false;
 
-        // ── Đủ điều kiện bay qua: cập nhật bookkeeping như đã tới node, rồi setup chặng tiếp ──
-        _currentState.LastNodeId = reportedNodeId ?? string.Empty;
-        _currentState.LastNodeSequenceId = currentNode.SequenceId;
-        _currentState.DistanceSinceLastNode = 0;
-        _currentState.AgvPosition!.X = _currentX;
-        _currentState.AgvPosition.Y = _currentY;
-        _currentVisualization.AgvPosition!.X = _currentX;
-        _currentVisualization.AgvPosition.Y = _currentY;
-
+        FinishEdgeActions();
         _currentNodeIndex = nextIndex;
         _prevNodeId = currentNode.NodeId ?? string.Empty;
-
-        _targetX = nextNode.NodePosition.X;
-        _targetY = nextNode.NodePosition.Y;
-
-        if (nextEdge?.Trajectory?.ControlPoints?.Count > 0)
-        {
-            var cps = nextEdge.Trajectory.ControlPoints;
-            int degree = nextEdge.Trajectory.Degree > 0 ? nextEdge.Trajectory.Degree : (cps.Count >= 4 ? 3 : 2);
-            List<ControlPoint> handles;
-            if (degree == 2 && cps.Count == 3)
-                handles = new List<ControlPoint> { cps[1] };
-            else if (degree == 3 && cps.Count == 4)
-                handles = new List<ControlPoint> { cps[1], cps[2] };
-            else if (cps.Count > 2)
-                handles = cps.Skip(1).Take(cps.Count - 2).ToList();
-            else
-                handles = cps;
-            _activeTrajectoryPoints = CurveUtils.GenerateCurvePoints(
-                _currentX, _currentY, _targetX, _targetY, handles, 50);
-            _currentTrajectorySegmentIndex = 0;
-        }
-        else
-        {
-            _activeTrajectoryPoints = null;
-            _currentTrajectorySegmentIndex = 0;
-        }
-
-        ConfigureMovementPlan(nextNode, nextEdge);
-
-        var previousMapId = _currentMapId;
-        _currentMapId = nextNode.NodePosition.MapId;
-        if (_currentState.AgvPosition != null) _currentState.AgvPosition.MapId = _currentMapId;
-        if (_currentVisualization?.AgvPosition != null) _currentVisualization.AgvPosition.MapId = _currentMapId;
-        if (!string.IsNullOrEmpty(previousMapId) && previousMapId != _currentMapId)
-        {
-            _logger.LogInformation("AGV {Serial}: Map transition {PrevMap} → {NewMap} at node {NodeId}",
-                _config.SerialNumber, previousMapId, _currentMapId, nextNode.NodeId);
-        }
-
+        PrepareMovement(nextNode, nextEdge);
         _currentEdgeMaxSpeed = nextEdge?.MaxSpeed ?? 0.0;
-        // KHÔNG reset _currentSpeed — giữ tốc độ bay qua.
         _isMoving = true;
         _currentState.Driving = true;
-
-        _logger.LogInformation("AGV {SerialNumber} fly-through node {NodeId} → {NextNodeId} (góc {Corner:F1}°)",
-            _config.SerialNumber, currentNode.NodeId, nextNode.NodeId, corner * 180.0 / Math.PI);
+        SetEdgeActions(nextEdge, "RUNNING");
         return true;
     }
 
-    /// <summary>
-    /// Khoảng cách từ vị trí hiện tại tới ĐIỂM DỪNG kế tiếp (node cuối / node có action /
-    /// rẽ gấp / đảo chiều / yêu cầu xoay tại chỗ). Node bay qua được cộng dồn vào,
-    /// nên xe không phanh về 0 ở mỗi node trung gian.
-    /// </summary>
+    // Dùng cùng đường cong và hướng xe khi xuất phát hoặc đi qua node trung gian.
+    private void PrepareMovement(Node node, Edge? edge)
+    {
+        var position = node.NodePosition!;
+        _targetX = position.X;
+        _targetY = position.Y;
+        _currentTrajectorySegmentIndex = 0;
+        _activeTrajectoryPoints = null;
+        if (edge?.Trajectory?.ControlPoints is { Count: > 0 } points)
+        {
+            // LIF gồm cả hai đầu mút, CurveUtils chỉ cần điểm điều khiển ở giữa.
+            var handles = points.Count > 2 ? points.GetRange(1, points.Count - 2) : points;
+            _activeTrajectoryPoints = CurveUtils.GenerateCurvePoints(_currentX, _currentY, _targetX, _targetY, handles, 50);
+        }
+
+        ConfigureMovementPlan(node, edge);
+        var previousMapId = _currentMapId;
+        _currentMapId = position.MapId;
+        if (_currentState.AgvPosition != null) _currentState.AgvPosition.MapId = _currentMapId;
+        if (_currentVisualization?.AgvPosition != null) _currentVisualization.AgvPosition.MapId = _currentMapId;
+        if (!string.IsNullOrEmpty(previousMapId) && previousMapId != _currentMapId)
+            _logger.LogInformation("{Serial} entered map {MapId} at {NodeId}", _config.SerialNumber, _currentMapId, node.NodeId);
+    }
+
+    // Cộng chiều dài các đoạn có thể đi qua liên tục để tính quãng đường phanh.
     private double ComputeDistanceToNextStop(double distanceToCurrentTarget)
     {
         if (_currentOrder == null) return distanceToCurrentTarget;
@@ -728,9 +576,7 @@ public partial class VirtualAgv
         double inDir = Math.Atan2(curY - inY, curX - inX);
         double outDir = Math.Atan2(nextNode.NodePosition.Y - curY, nextNode.NodePosition.X - curX);
         if (Math.Abs(NormalizeAngle(outDir - inDir)) > 0.6) return true;
-        // Node yêu cầu heading đến (node.Theta) lệch hướng đi tiếp → phải dừng xoay.
-        // Với node đang tới, _arrivalTheta đã được tính từ node.Theta/edge orientation;
-        // với node nhìn trước, kiểm tra trực tiếp node.Theta.
+        // Kiểm tra hướng đến đã tính cho node hiện tại và hướng yêu cầu ở node tiếp theo.
         double? requiredTheta = nodeIndex == _currentNodeIndex
             ? _arrivalTheta
             : node.NodePosition?.Theta;
@@ -743,9 +589,7 @@ public partial class VirtualAgv
         return false;
     }
 
-    // ── Angle helpers ────────────────────────────────────────────────────
 
-    // Helper method to normalize angle to [-pi, pi].
     private static double NormalizeAngle(double angle)
     {
         while (angle > Math.PI) angle -= 2 * Math.PI;
@@ -753,6 +597,5 @@ public partial class VirtualAgv
         return angle;
     }
 
-    // VDA5050 expects theta in radians within [-pi, pi].
     private double ToServerTheta(double radians) => NormalizeAngle(radians);
 }
