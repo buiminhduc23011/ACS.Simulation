@@ -4,7 +4,14 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/logo.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="ACS Simulator — VDA5050 fleet test console: simulated AGVs, workflow pump and connection settings." />
+    <meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <title>ACS Simulator</title>
+    <script>
+      // Apply saved theme before first paint to avoid a light flash on dark-mode users
+      try { document.documentElement.dataset.theme = localStorage.getItem('themeMode') === 'light' ? 'light' : 'dark'; } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -32,7 +32,9 @@ try
 
     // Core services
     builder.Services.AddSingleton<FleetPersistenceService>();
+    builder.Services.AddSingleton<ConformanceFindingStore>();
     builder.Services.AddSingleton<SimulatorService>();
+    builder.Services.AddHostedService<UnknownAgvMqttObserver>();
     builder.Services.AddHostedService<SimulatorBroadcastService>();
     builder.Services.AddSingleton<SimulatorMapGraphLoaderService>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<SimulatorMapGraphLoaderService>());

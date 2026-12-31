@@ -8,7 +8,7 @@ namespace ACS.Simulator.API.Core.Models;
 public class Vda5050Visualization
 {
     [JsonPropertyName("headerId")]
-    public int HeaderId { get; set; }
+    public long HeaderId { get; set; }
 
     [JsonPropertyName("timestamp")]
     public DateTime Timestamp { get; set; }

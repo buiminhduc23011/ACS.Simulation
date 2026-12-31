@@ -2,12 +2,14 @@ import React, { useEffect, useRef } from 'react';
 import { Button, Col, Flex, Form, InputNumber, Row, Space, Typography } from 'antd';
 import { SectionCard } from '../../../../shared/ui/SectionCard';
 import { useFleetApi } from '../../hooks/useFleetApi';
+import { useLanguage } from '../../../../contexts/LanguageContext';
 import type { AgvPanelProps } from './types';
 
 const { Text } = Typography;
 
 /** Battery/Motion config panel: battery level, charge/drain durations, speed/accel limits. */
 export const AgvConfigPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, run }) => {
+  const { t } = useLanguage();
   const { setBattery, setBatteryConfig, setBatteryDrainConfig, setMotionConfig } = useFleetApi();
   const [batteryForm] = Form.useForm();
   const [batteryConfigForm] = Form.useForm();
@@ -54,7 +56,7 @@ export const AgvConfigPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, run 
   }, [id, agv.motion, motionForm]);
 
   return (
-    <SectionCard title="Battery / Motion Config" style={{ marginBottom: 16 }}>
+    <SectionCard title={t('panel.batteryConfig')} style={{ marginBottom: 16 }}>
       <Flex vertical gap={14}>
         <Form
           form={batteryForm}
@@ -63,11 +65,11 @@ export const AgvConfigPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, run 
           initialValues={{ batteryLevel: agv.batteryLevel ?? 100 }}
           onFinish={(v) => run('bat', () => setBattery(id, v.batteryLevel, false))}
         >
-          <Form.Item name="batteryLevel" label="Battery (%)" rules={[{ required: true, message: 'Required' }]} style={{ marginBottom: 6 }}>
+          <Form.Item name="batteryLevel" label={t('panel.batteryPct')} rules={[{ required: true, message: t('common.required') }]} style={{ marginBottom: 6 }}>
             <InputNumber min={0} max={100} precision={1} style={{ width: 110 }} />
           </Form.Item>
           <Button htmlType="submit" size="small" type="primary" loading={loading === 'bat'}>
-            Set battery
+            {t('panel.setBattery')}
           </Button>
         </Form>
 
@@ -80,15 +82,15 @@ export const AgvConfigPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, run 
         >
           <Form.Item
             name="fullChargeHours"
-            label="Full charge (h)"
-            tooltip="Linear time from 0 to 100%"
-            rules={[{ required: true, message: 'Enter charge hours' }]}
+            label={t('panel.fullChargeH')}
+            tooltip={t('panel.fullChargeTooltip')}
+            rules={[{ required: true, message: t('panel.fullChargeRequired') }]}
             style={{ marginBottom: 6 }}
           >
             <InputNumber min={0.01} max={1000} step={0.1} precision={2} placeholder="e.g. 5.6" />
           </Form.Item>
           <Button htmlType="submit" size="small" type="primary" loading={loading === 'battCfg'}>
-            Save charge time
+            {t('panel.saveChargeTime')}
           </Button>
         </Form>
         {agv.battery && (
@@ -106,15 +108,15 @@ export const AgvConfigPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, run 
         >
           <Form.Item
             name="continuousOperatingHours"
-            label="Runtime (h)"
-            tooltip="Linear time from 100% to 0% while driving"
-            rules={[{ required: true, message: 'Enter runtime hours' }]}
+            label={t('panel.runtimeH')}
+            tooltip={t('panel.runtimeTooltip')}
+            rules={[{ required: true, message: t('panel.runtimeRequired') }]}
             style={{ marginBottom: 6 }}
           >
             <InputNumber min={0.01} max={1000} step={0.5} precision={2} placeholder="e.g. 8" />
           </Form.Item>
           <Button htmlType="submit" size="small" type="primary" loading={loading === 'battDrain'}>
-            Save runtime
+            {t('panel.saveRuntime')}
           </Button>
         </Form>
         {agv.battery && (
@@ -135,28 +137,28 @@ export const AgvConfigPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, run 
           onFinish={(v) => run('motion', () => setMotionConfig(id, v.maxSpeed, v.acceleration, v.deceleration))}
         >
           <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 8 }}>
-            Speed limit, acceleration and braking (edge speed is clamped by max speed).
+            {t('panel.motionNote')}
           </Text>
           <Row gutter={8}>
             <Col span={8}>
-              <Form.Item name="maxSpeed" label="Max speed (m/s)" rules={[{ required: true, message: 'Required' }]} style={{ marginBottom: 8 }}>
+              <Form.Item name="maxSpeed" label={t('panel.maxSpeed')} rules={[{ required: true, message: t('common.required') }]} style={{ marginBottom: 8 }}>
                 <InputNumber min={0.05} max={10} step={0.1} precision={2} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col span={8}>
-              <Form.Item name="acceleration" label="Accel (m/s²)" rules={[{ required: true, message: 'Required' }]} style={{ marginBottom: 8 }}>
+              <Form.Item name="acceleration" label={t('panel.accel')} rules={[{ required: true, message: t('common.required') }]} style={{ marginBottom: 8 }}>
                 <InputNumber min={0.05} max={10} step={0.1} precision={2} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col span={8}>
-              <Form.Item name="deceleration" label="Decel (m/s²)" rules={[{ required: true, message: 'Required' }]} style={{ marginBottom: 8 }}>
+              <Form.Item name="deceleration" label={t('panel.decel')} rules={[{ required: true, message: t('common.required') }]} style={{ marginBottom: 8 }}>
                 <InputNumber min={0.05} max={10} step={0.1} precision={2} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
           </Row>
           <Space>
             <Button htmlType="submit" size="small" type="primary" loading={loading === 'motion'}>
-              Save motion limits
+              {t('panel.saveMotion')}
             </Button>
           </Space>
         </Form>

@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useState, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { ConfigProvider, Spin, theme } from 'antd';
 import { ThemeContext } from './contexts/ThemeContext';
+import { LanguageProvider } from './contexts/LanguageContext';
 import { AppLayout } from './layouts/AppLayout';
 import { DARK_COLORS, LIGHT_COLORS, UI_TOKENS } from './shared/ui/tokens';
 
@@ -9,6 +10,7 @@ const DashboardPage = lazy(() => import('./features/dashboard/pages/DashboardPag
 const FleetPage = lazy(() => import('./features/fleet/pages/FleetPage').then((m) => ({ default: m.FleetPage })));
 const AgvControlPage = lazy(() => import('./features/fleet/pages/AgvControlPage').then((m) => ({ default: m.AgvControlPage })));
 const PumpPage = lazy(() => import('./features/pump/pages/PumpPage').then((m) => ({ default: m.PumpPage })));
+const ConformancePage = lazy(() => import('./features/conformance/pages/ConformancePage').then((m) => ({ default: m.ConformancePage })));
 const SettingsPage = lazy(() => import('./features/settings/pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 
 const loader = (
@@ -31,6 +33,7 @@ export const App: React.FC = () => {
   const colors = isDarkMode ? DARK_COLORS : LIGHT_COLORS;
 
   return (
+    <LanguageProvider>
     <ThemeContext.Provider value={{ isDarkMode, toggleTheme }}>
       <ConfigProvider
         theme={{
@@ -66,7 +69,17 @@ export const App: React.FC = () => {
             },
             Card: { borderRadiusLG: UI_TOKENS.borderRadiusMd },
             Button: { borderRadius: UI_TOKENS.borderRadius, fontWeight: 500 },
-            Menu: { itemBg: 'transparent' },
+            Menu: {
+              itemBg: 'transparent',
+              itemHoverBg: colors.borderSubtle,
+              itemActiveBg: colors.borderSubtle,
+              itemSelectedBg: isDarkMode ? 'rgba(59, 130, 246, 0.22)' : '#EFF6FF',
+              itemSelectedColor: isDarkMode ? '#93C5FD' : '#1D4ED8',
+              itemColor: colors.textSecondary,
+              itemHoverColor: colors.textMain,
+              itemBorderRadius: 8,
+            },
+            Tooltip: { colorBgSpotlight: isDarkMode ? '#334155' : '#0F172A' },
             Table: {
               headerBg: colors.bgLayout,
               headerColor: colors.textTertiary,
@@ -85,6 +98,7 @@ export const App: React.FC = () => {
                 <Route path="/" element={<DashboardPage />} />
                 <Route path="/fleet" element={<FleetPage />} />
                 <Route path="/fleet/:id/control" element={<AgvControlPage />} />
+                <Route path="/conformance" element={<ConformancePage />} />
                 <Route path="/pump" element={<PumpPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
@@ -94,5 +108,6 @@ export const App: React.FC = () => {
         </BrowserRouter>
       </ConfigProvider>
     </ThemeContext.Provider>
+    </LanguageProvider>
   );
 };

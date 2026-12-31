@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { Button, Col, Flex, Row, Typography, message } from 'antd';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
+import { Badge, Button, Col, Flex, Row, Tabs, Typography, message } from 'antd';
 import { ArrowLeftOutlined, PlayCircleOutlined, StopOutlined } from '@ant-design/icons';
 import { useShallow } from 'zustand/react/shallow';
 import { useFleetStore } from '../../../store/fleetStore';
 import { useLayoutStore } from '../../../store/layoutStore';
+import { useLanguage } from '../../../contexts/LanguageContext';
 import { useFleetApi } from '../hooks/useFleetApi';
 import { AgvMqttTracePanel } from '../components/AgvMqttTracePanel';
 import { AgvOverviewPanel } from '../components/control/AgvOverviewPanel';
@@ -27,15 +28,17 @@ const HeaderStat: React.FC<{ label: string; value: React.ReactNode; color?: stri
 export const AgvControlPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const agv = useFleetStore(useShallow((s) => (id ? s.agvs[id] : undefined)));
   const { fetchFleet, startAgv, stopAgv, fetchInboundMessages, fetchOutboundState } = useFleetApi();
 
   const [loading, setLoading] = useState<string | null>(null);
 
-  const run = useCallback(async (key: string, fn: () => Promise<void>) => {
+  const run = useCallback(async (key: string, fn: () => Promise<void>, successMsg?: string) => {
     setLoading(key);
     try {
       await fn();
+      if (successMsg) message.success(successMsg);
     } catch (err) {
       message.error(getApiErrorMessage(err, 'Request failed'));
     } finally {
@@ -47,6 +50,7 @@ export const AgvControlPage: React.FC = () => {
 
   const isManual = agv ? (agv.operatingMode ?? 'AUTOMATIC').toUpperCase() === 'MANUAL' : false;
 
+  const { t } = useLanguage();
   const setHeaderLeft = useLayoutStore((s) => s.setHeaderLeft);
   const setHeaderRight = useLayoutStore((s) => s.setHeaderRight);
   useEffect(() => {
@@ -56,12 +60,12 @@ export const AgvControlPage: React.FC = () => {
     const notifColor = notif?.type === 'ERROR' ? 'var(--error-color)' : notif?.type === 'WARNING' ? 'var(--warning-color)' : 'var(--info-color)';
     setHeaderLeft(
       <Flex align="center" gap={10} wrap="wrap" className="header-left-compact">
-        <Button type="text" size="small" icon={<ArrowLeftOutlined />} onClick={() => navigate('/fleet')} aria-label="Back to Fleet" />
+        <Button type="text" size="small" icon={<ArrowLeftOutlined />} onClick={() => navigate('/fleet')} aria-label={t('control.backToFleet')} />
         <Text strong style={{ fontSize: 14, whiteSpace: 'nowrap' }}>{agv.serialNumber}</Text>
         <Text type="secondary" className="header-subtitle">
           {agv.manufacturer || 'N/A'} · {agv.ipAddress} · map {agv.mapId || '—'} · pos {agv.posX?.toFixed(1)}, {agv.posY?.toFixed(1)}
         </Text>
-        <StatusBadge variant={agv.isConnected ? 'success' : 'error'} text={agv.isConnected ? 'ONLINE' : 'OFFLINE'} />
+        <StatusBadge variant={agv.isConnected ? 'success' : 'error'} text={agv.isConnected ? t('control.online') : t('control.offline')} />
         <StatusBadge status={agv.status} />
         <StatusBadge variant={isManual ? 'warning' : 'neutral'} text={agv.operatingMode ?? 'AUTOMATIC'} dot={false} />
         {agv.holdActions && <StatusBadge variant="warning" text="HOLD" dot={false} />}
@@ -74,10 +78,10 @@ export const AgvControlPage: React.FC = () => {
     );
     setHeaderRight(
       <Flex align="center" gap={14}>
-        <HeaderStat label="Battery" value={`${Math.round(agv.batteryLevel ?? 0)}%${agv.isCharging ? ' ⚡' : ''}`} color={batColor} />
-        <HeaderStat label="Speed" value={`${Math.hypot(agv.speedX ?? 0, agv.speedY ?? 0).toFixed(2)} m/s`} />
-        <HeaderStat label="Load" value={agv.loadCount ?? 0} />
-        <HeaderStat label="Errors" value={agv.errorCount ?? 0} color={agv.errorCount > 0 ? 'var(--error-color)' : undefined} />
+        <HeaderStat label={t('control.battery')} value={`${Math.round(agv.batteryLevel ?? 0)}%${agv.isCharging ? ' ⚡' : ''}`} color={batColor} />
+        <HeaderStat label={t('control.speed')} value={`${Math.hypot(agv.speedX ?? 0, agv.speedY ?? 0).toFixed(2)} m/s`} />
+        <HeaderStat label={t('control.load')} value={agv.loadCount ?? 0} />
+        <HeaderStat label={t('control.errors')} value={agv.errorCount ?? 0} color={agv.errorCount > 0 ? 'var(--error-color)' : undefined} />
         <Button
           size="small"
           type="primary"
@@ -86,7 +90,7 @@ export const AgvControlPage: React.FC = () => {
           loading={loading === 'start'}
           onClick={() => run('start', () => startAgv(id))}
         >
-          Start
+          {t('common.start')}
         </Button>
         <Button
           size="small"
@@ -96,22 +100,22 @@ export const AgvControlPage: React.FC = () => {
           loading={loading === 'stop'}
           onClick={() => run('stop', () => stopAgv(id))}
         >
-          Stop
+          {t('common.stop')}
         </Button>
       </Flex>,
     );
     return () => { setHeaderLeft(null); setHeaderRight(null); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agv, id, loading, isManual, navigate, setHeaderLeft, setHeaderRight]);
+  }, [agv, id, loading, isManual, navigate, setHeaderLeft, setHeaderRight, t]);
 
-  if (!id) return <Text type="danger">No AGV ID specified</Text>;
+  if (!id) return <Text type="danger">{t('control.noId')}</Text>;
   if (!agv) {
     return (
       <Flex vertical align="flex-start" gap={12}>
-        <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/fleet')}>Back to Fleet</Button>
+        <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/fleet')}>{t('control.backToFleet')}</Button>
         <Flex align="center" gap={8}>
-          <StatusBadge variant="warning" text="Not found" dot={false} />
-          <Text type="secondary">AGV &quot;{id}&quot; not found. It may not have been created yet.</Text>
+          <StatusBadge variant="warning" text={t('control.notFound')} dot={false} />
+          <Text type="secondary">{t('control.notFoundMsg', { id })}</Text>
         </Flex>
       </Flex>
     );
@@ -119,26 +123,81 @@ export const AgvControlPage: React.FC = () => {
 
   const panelProps = { agv, id, loading, run };
 
+  // Gộp gọn còn 3 tab: Tổng quan & Lỗi (kèm MQTT Monitor bên dưới) ·
+  //Di chuyển · Tải & Cấu hình. Tab nằm trên URL để deep-link được;
+  // destroyInactiveTabPane: panel không xem tới thì không mount.
+  const tabParam = searchParams.get('tab');
+  const validTabs = ['overview', 'movement', 'loadconfig'] as const;
+  // Link cũ ?tab=load|config → loadconfig; ?tab=errors|mqtt → overview (đã gộp vào đó)
+  const normalizedTab =
+    tabParam === 'load' || tabParam === 'config' ? 'loadconfig' :
+    tabParam === 'errors' || tabParam === 'mqtt' ? 'overview' : tabParam;
+  const activeTab = (validTabs as readonly string[]).includes(normalizedTab ?? '')
+    ? (normalizedTab as string)
+    : 'overview';
+  const setActiveTab = (key: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (key === 'overview') next.delete('tab');
+    else next.set('tab', key);
+    setSearchParams(next, { replace: true });
+  };
+
   return (
-    <Row gutter={[16, 16]}>
-      <Col xs={24} xl={8}>
-        <AgvOverviewPanel {...panelProps} />
-        <AgvLoadPanel {...panelProps} />
-      </Col>
-      <Col xs={24} xl={8}>
-        <AgvMovementPanel {...panelProps} />
-        <AgvConfigPanel {...panelProps} />
-      </Col>
-      <Col xs={24} xl={8}>
-        <AgvErrorsPanel {...panelProps} />
-        <AgvMqttTracePanel
-          id={id}
-          manufacturer={agv.manufacturer}
-          serialNumber={agv.serialNumber}
-          fetchInboundMessages={fetchInboundMessages}
-          fetchOutboundState={fetchOutboundState}
-        />
-      </Col>
-    </Row>
+    <Tabs
+      activeKey={activeTab}
+      onChange={setActiveTab}
+      destroyInactiveTabPane
+      items={[
+        {
+          key: 'overview',
+          label: (
+            <span>
+              {t('control.tabOverviewErrors')}{' '}
+              {(agv.errorCount ?? 0) > 0 && (
+                <Badge count={agv.errorCount} size="small" color="var(--error-color)" />
+              )}
+            </span>
+          ),
+          children: (
+            <>
+              <Row gutter={[16, 16]}>
+                <Col xs={24} xl={15}>
+                  <AgvOverviewPanel {...panelProps} />
+                </Col>
+                <Col xs={24} xl={9}>
+                  <AgvErrorsPanel {...panelProps} />
+                </Col>
+              </Row>
+              <AgvMqttTracePanel
+                id={id}
+                manufacturer={agv.manufacturer}
+                serialNumber={agv.serialNumber}
+                fetchInboundMessages={fetchInboundMessages}
+                fetchOutboundState={fetchOutboundState}
+              />
+            </>
+          ),
+        },
+        {
+          key: 'movement',
+          label: t('panel.movement'),
+          children: <AgvMovementPanel {...panelProps} />,
+        },
+        {
+          key: 'loadconfig',
+          label: t('control.tabLoadConfig'),
+          children: (
+            <Row gutter={[16, 16]}>
+              <Col xs={24} xl={12}>
+                <AgvLoadPanel {...panelProps} />
+              </Col>
+              <Col xs={24} xl={12}>
+                <AgvConfigPanel {...panelProps} />
+              </Col>
+            </Row>
+          ),
+        },
+      ]}
+    />
   );
 };

@@ -4,6 +4,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { SearchOutlined } from '@ant-design/icons';
 import { SectionCard } from '../../../shared/ui/SectionCard';
 import { useTableAreaY } from '../hooks/useTableAreaY';
+import { useLanguage } from '../../../contexts/LanguageContext';
 import type { IWorkflowSummary } from '../../../types/pump';
 
 const { Text } = Typography;
@@ -19,6 +20,7 @@ interface Props {
 
 /** Workflow selection table with search + select all/none. */
 export const WorkflowPicker: React.FC<Props> = ({ workflows, selectedIds, active, onSaveIds, onLoad, loading }) => {
+  const { t } = useLanguage();
   const [search, setSearch] = useState('');
   const area = useTableAreaY(active);
 
@@ -37,7 +39,7 @@ export const WorkflowPicker: React.FC<Props> = ({ workflows, selectedIds, active
 
   return (
     <SectionCard
-      title="Workflows to pump"
+      title={t('pump.workflowsToPump')}
       noPadding
       style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
       styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } }}
@@ -47,14 +49,14 @@ export const WorkflowPicker: React.FC<Props> = ({ workflows, selectedIds, active
             allowClear
             size="small"
             prefix={<SearchOutlined />}
-            placeholder="Filter id / name…"
+            placeholder={t('pump.workflowFilter')}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             style={{ width: 180 }}
           />
-          <Button size="small" onClick={onLoad} loading={loading}>Reload from ACS</Button>
-          <Button size="small" onClick={() => onSaveIds(workflows.map((w) => w.id))}>Select all</Button>
-          <Button size="small" onClick={() => onSaveIds([])}>Clear all</Button>
+          <Button size="small" onClick={onLoad} loading={loading}>{t('pump.reloadFromAcs')}</Button>
+          <Button size="small" onClick={() => onSaveIds(workflows.map((w) => w.id))}>{t('pump.selectAll')}</Button>
+          <Button size="small" onClick={() => onSaveIds([])}>{t('pump.clearAll')}</Button>
         </Space>
       }
     >

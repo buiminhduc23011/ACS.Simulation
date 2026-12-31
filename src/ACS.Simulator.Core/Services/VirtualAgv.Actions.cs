@@ -225,6 +225,21 @@ public partial class VirtualAgv
 
     public async Task AddErrorAsync(string errorType, string errorLevel = "WARNING", string? description = null)
     {
+        // AGV stop: loop không chạy — áp dụng trực tiếp như các lệnh preset khác,
+        // nếu không lỗi chỉ nằm trong channel tới khi start và UI tưởng bị từ chối.
+        if (!_isRunning)
+        {
+            _currentState.Errors.Add(new VdaError
+            {
+                ErrorType = errorType,
+                ErrorLevel = errorLevel,
+                ErrorDescription = description
+            });
+            PauseMovement();
+            RefreshSnapshot();
+            return;
+        }
+
         _commandChannel.Writer.TryWrite(new AddErrorCmd(errorType, errorLevel, description));
         await Task.CompletedTask;
     }
@@ -240,6 +255,18 @@ public partial class VirtualAgv
     public async Task<int> ClearAllErrorsAsync()
     {
         int count = GetSnapshot().Errors.Count;
+        if (!_isRunning)
+        {
+            _currentState.Errors.Clear();
+            _currentState.SafetyState.EStop = "NONE";
+            _currentState.SafetyState.FieldViolation = false;
+            _currentState.Paused = false;
+            _pauseLatched = false;
+            RestorePosition();
+            RefreshSnapshot();
+            return count;
+        }
+
         _commandChannel.Writer.TryWrite(new ClearErrorCmd(null));
         await Task.CompletedTask;
         return count;
@@ -248,6 +275,13 @@ public partial class VirtualAgv
     /// <summary>Inject a predefined error template with its side-effect applied.</summary>
     public async Task InjectErrorTemplateAsync(ErrorTemplate template)
     {
+        if (!_isRunning)
+        {
+            await InjectErrorTemplateInternalAsync(template);
+            RefreshSnapshot();
+            return;
+        }
+
         _commandChannel.Writer.TryWrite(new InjectErrorTemplateCmd(template));
         await Task.CompletedTask;
     }

@@ -4,6 +4,7 @@ import { SyncOutlined } from '@ant-design/icons';
 import { SectionCard } from '../../../shared/ui/SectionCard';
 import { StatusBadge } from '../../../shared/ui/StatusBadge';
 import type { IPumpSnapshot } from '../../../types/pump';
+import { useLanguage } from '../../../contexts/LanguageContext';
 
 const { Text } = Typography;
 
@@ -15,6 +16,7 @@ interface Props {
 
 /** Health banner: ACS/key/backoff/auth + countdown tới tick kế. */
 export const PumpStatusBanner: React.FC<Props> = ({ state, pumpEnabled, nextTick }) => {
+  const { t } = useLanguage();
   const acsOnline = state?.acsReachable === true;
   const targetRunning = state?.targetRunning ?? 0;
   return (
@@ -24,23 +26,23 @@ export const PumpStatusBanner: React.FC<Props> = ({ state, pumpEnabled, nextTick
           <SyncOutlined spin={pumpEnabled} style={{ color: pumpEnabled ? 'var(--primary-color)' : 'var(--text-quaternary)' }} />
           <StatusBadge
             variant={!state ? 'neutral' : acsOnline ? 'success' : 'error'}
-            text={!state ? 'ACS unknown' : acsOnline ? `ACS online${state.acsVersion ? ` v${state.acsVersion}` : ''}` : 'ACS unreachable'}
+            text={!state ? t('pump.acsUnknown') : acsOnline ? `${t('pump.acsOnline')}${state.acsVersion ? ` v${state.acsVersion}` : ''}` : t('status.acsUnreachable')}
           />
           <StatusBadge
             variant={state?.hasApiKey ? 'success' : 'error'}
-            text={state?.hasApiKey ? `Key: ${state.keySource || 'set'}` : 'Key missing'}
+            text={state?.hasApiKey ? t('pump.keySet', { source: state.keySource || 'set' }) : t('pump.keyMissing')}
             dot={false}
           />
           {state?.backoffDelayMs ? (
-            <StatusBadge variant="warning" text={`Backoff ${(state.backoffDelayMs / 1000).toFixed(1)}s`} />
+            <StatusBadge variant="warning" text={`${t('status.backoff')} ${(state.backoffDelayMs / 1000).toFixed(1)}s`} />
           ) : null}
-          {state?.rateWarning && <StatusBadge variant="error" text="Rate warning" />}
+          {state?.rateWarning && <StatusBadge variant="error" text={t('pump.rateWarning')} />}
           <Text style={{ fontSize: 12, color: 'var(--text-secondary)', flexShrink: 0 }}>
             {pumpEnabled
               ? nextTick
-                ? `Next tick in ${nextTick.remainSec}s — each tx polls at most once / ${state?.intervalSeconds ?? 1}s (+jitter); max 1 workflow start per tick`
-                : 'Scheduling next tick…'
-              : `Pump OFF — when enabled, keeps up to ${targetRunning} transactions running; each tx polls at most once / ${state?.intervalSeconds ?? 15}s`}
+                ? t('pump.nextTick', { sec: nextTick.remainSec, interval: state?.intervalSeconds ?? 1 })
+                : t('pump.scheduling')
+              : t('pump.offNote', { target: targetRunning, interval: state?.intervalSeconds ?? 15 })}
           </Text>
           <Progress
             percent={pumpEnabled ? nextTick?.pct ?? 0 : 0}
@@ -52,9 +54,9 @@ export const PumpStatusBanner: React.FC<Props> = ({ state, pumpEnabled, nextTick
         </Flex>
         {state?.authError && (
           <Flex align="center" gap={8} wrap>
-            <StatusBadge variant="error" text="Auth stopped" dot={false} />
+            <StatusBadge variant="error" text={t('pump.authStopped')} dot={false} />
             <Text type="danger" style={{ fontSize: 12 }}>
-              Pump stopped: invalid API key/config — update key to resume.
+              {t('pump.authStoppedNote')}
               {` ${state.authError}${state.keySource ? ` (key source: ${state.keySource})` : ''}`}
             </Text>
           </Flex>

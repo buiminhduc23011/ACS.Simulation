@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Button, Space, Popconfirm, Typography, Tooltip, Table, Input, Select,
-  Switch, Dropdown, Modal, Progress, Flex, message,
+  Switch, Dropdown, Modal, Progress, Flex, message, Divider, Tag, Empty,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -13,9 +13,10 @@ import {
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { useFleetStore } from '../../../store/fleetStore';
+import { useLanguage } from '../../../contexts/LanguageContext';
 import { useLayoutStore } from '../../../store/layoutStore';
 import { useFleetApi } from '../hooks/useFleetApi';
-import type { ISimAgv } from '../../../types/agv';
+import type { IFleetConformanceFinding, ISimAgv } from '../../../types/agv';
 import { SectionCard } from '../../../shared/ui/SectionCard';
 import { StatusBadge } from '../../../shared/ui/StatusBadge';
 import { exportFleetCsv } from '../../../shared/utils/csv';
@@ -29,12 +30,23 @@ const { Text } = Typography;
 
 type StatusFilter = 'all' | 'online' | 'offline' | 'error' | 'driving' | 'low' | 'stopped';
 
+const CONFORMANCE_POLL_MS = 3000;
+
+function findingSeverityColor(severity: string): string {
+  const upper = severity.toUpperCase();
+  if (upper === 'ERROR' || upper === 'FATAL' || upper === 'CRITICAL') return 'red';
+  if (upper === 'WARNING') return 'gold';
+  return 'blue';
+}
+
 export const FleetPage: React.FC = () => {
+  const { t } = useLanguage();
   const agvs = useFleetStore(useShallow((s) => Object.values(s.agvs).sort((a, b) => a.id.localeCompare(b.id))));
   const {
     fetchFleet, createAgv, updateAgv, deleteAgv, startAgv, stopAgv, liftAgv, lowerAgv,
     bulkCreate, startMany, stopMany, deleteMany, importAgvs, refillBatteryMany, liftMany, lowerMany,
     applyMotionToMany, applyActionsToMany, applyBatteryConfigToMany, applyBatteryDrainToMany,
+    fetchConformanceFindings,
   } = useFleetApi();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -65,8 +77,43 @@ export const FleetPage: React.FC = () => {
   }, [statusParam]);
   const [mapFilter, setMapFilter] = useState<string | undefined>();
   const [busy, setBusy] = useState<string | null>(null);
+  const [conformanceFindings, setConformanceFindings] = useState<IFleetConformanceFinding[]>([]);
+  const [conformanceOpen, setConformanceOpen] = useState(false);
+  const [conformanceFilterAgv, setConformanceFilterAgv] = useState<string | null>(null);
 
   useEffect(() => { fetchFleet(); }, [fetchFleet]);
+
+  // Poll tổng hợp vi phạm VDA5050 cấp fleet (findings gắn với order/instantActions ACS gửi).
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const findings = await fetchConformanceFindings();
+        if (!cancelled) setConformanceFindings(findings);
+      } catch {
+        /* transient API error: giữ dữ liệu lần trước */
+      }
+    };
+    void load();
+    const id = setInterval(load, CONFORMANCE_POLL_MS);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [fetchConformanceFindings]);
+
+  const conformanceByAgv = useMemo(() => {
+    const map = new Map<string, { total: number; errors: number }>();
+    for (const f of conformanceFindings) {
+      const cur = map.get(f.agvId) ?? { total: 0, errors: 0 };
+      cur.total += 1;
+      if (['ERROR', 'FATAL', 'CRITICAL'].includes(f.severity.toUpperCase())) cur.errors += 1;
+      map.set(f.agvId, cur);
+    }
+    return map;
+  }, [conformanceFindings]);
+
+  const conformanceVisible = useMemo(
+    () => (conformanceFilterAgv ? conformanceFindings.filter((f) => f.agvId === conformanceFilterAgv) : conformanceFindings),
+    [conformanceFindings, conformanceFilterAgv],
+  );
 
   const runBulk = React.useCallback(async (key: string, fn: () => Promise<void>) => {
     setBusy(key);
@@ -127,77 +174,30 @@ export const FleetPage: React.FC = () => {
   const filteredRef = useRef(filteredAgvs);
   filteredRef.current = filteredAgvs;
 
+  // Header chỉ giữ tiêu đề + tóm tắt; bulk actions nằm trong toolbar của trang
+  // (trước đây nhồi vào header khiến title bị cắt và nút tràn màn hình).
   useEffect(() => {
     setHeaderLeft(
-      <Flex align="center" gap={10} style={{ minWidth: 0 }}>
-        <Text strong style={{ fontSize: 15, whiteSpace: 'nowrap' }}>Fleet Management</Text>
-      </Flex>,
+      <Text strong style={{ fontSize: 15, whiteSpace: 'nowrap' }}>{t('fleet.title')}</Text>,
     );
     return () => setHeaderLeft(null);
-  }, [setHeaderLeft]);
+  }, [setHeaderLeft, t]);
 
+  useEffect(() => { setHeaderRight(null); }, [setHeaderRight]);
+
+  // Phím "/" focus vào ô search (khi không đang gõ trong input khác)
+  const searchRef = useRef<React.ElementRef<typeof Input>>(null);
   useEffect(() => {
-    setHeaderRight(
-      <Space size={8}>
-        <Button size="small" icon={<PlayCircleOutlined />} loading={busy === 'startAll'}
-          onClick={() => runBulk('startAll', () => startMany())}>
-          Start All
-        </Button>
-        <Popconfirm
-          title="Stop all AGVs?" description="All running AGVs go offline." okText="Stop All"
-          onConfirm={() => runBulk('stopAll', () => stopMany())}
-        >
-          <Button size="small" danger icon={<StopOutlined />} loading={busy === 'stopAll'}>Stop All</Button>
-        </Popconfirm>
-        <Tooltip title="Lift load on all AGVs">
-          <Button size="small" icon={<VerticalAlignTopOutlined />} loading={busy === 'liftAll'}
-            onClick={() => runBulk('liftAll', () => liftMany())}>
-            Lift All
-          </Button>
-        </Tooltip>
-        <Tooltip title="Set all AGV batteries to 100%">
-          <Button size="small" icon={<PercentageOutlined />} loading={busy === 'batteryAll'}
-            onClick={() => runBulk('batteryAll', () => refillBatteryMany())}>
-            Refill Battery
-          </Button>
-        </Tooltip>
-        <Tooltip title="Apply speed / action duration / battery settings to multiple AGVs">
-          <Button size="small" icon={<SettingOutlined />} onClick={() => setApplyAllOpen(true)}>
-            Apply All
-          </Button>
-        </Tooltip>
-        <Dropdown
-          trigger={['click']}
-          menu={{
-            items: [
-              { key: 'bulk-create', label: 'Bulk Create…', icon: <AppstoreAddOutlined />, onClick: () => setBulkOpen(true) },
-              { key: 'import', label: 'Import CSV…', icon: <ImportOutlined />, onClick: () => setImportOpen(true) },
-              { key: 'export', label: 'Export CSV', icon: <ExportOutlined />, onClick: () => exportFleetCsv(filteredRef.current) },
-              { type: 'divider' },
-              {
-                key: 'delete-all', label: 'Delete All…', icon: <DeleteOutlined />, danger: true,
-                onClick: () => Modal.confirm({
-                  title: 'Delete the entire fleet?',
-                  content: `All ${agvs.length} simulated AGVs will be stopped and removed.`,
-                  okButtonProps: { danger: true },
-                  okText: 'Delete All',
-                  onOk: () => deleteMany(),
-                }),
-              },
-            ],
-          }}
-        >
-          <Tooltip title="Fleet actions"><Button size="small" icon={<MoreOutlined />} /></Tooltip>
-        </Dropdown>
-        <Button size="small" type="primary" icon={<PlusOutlined />}
-          onClick={() => { setEditingAgv(null); setModalOpen(true); }}>
-          Add AGV
-        </Button>
-      </Space>,
-    );
-    return () => setHeaderRight(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [setHeaderRight, busy, agvs.length, startMany, stopMany, deleteMany, refillBatteryMany, liftMany]);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      e.preventDefault();
+      searchRef.current?.focus();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   // Chỉ table body scroll: đo vùng còn lại trừ thead + pagination.
   const tableAreaRef = useRef<HTMLDivElement>(null);
@@ -220,7 +220,7 @@ export const FleetPage: React.FC = () => {
 
   const columns: ColumnsType<ISimAgv> = useMemo(() => [
     {
-      title: 'AGV', key: 'agv', width: 140,
+      title: t('fleet.colAgv'), key: 'agv', width: 140,
       sorter: (a, b) => a.id.localeCompare(b.id),
       defaultSortOrder: 'ascend',
       render: (_, rec) => (
@@ -239,16 +239,16 @@ export const FleetPage: React.FC = () => {
       ),
     },
     {
-      title: 'Status', dataIndex: 'status', key: 'status', width: 110,
+      title: t('fleet.colStatus'), dataIndex: 'status', key: 'status', width: 110,
       render: (s: ISimAgv['status'], rec) => (
         <Space direction="vertical" size={2}>
           <StatusBadge status={s} />
-          {!rec.isRunning && <Text style={{ fontSize: 10, color: 'var(--text-quaternary)' }}>STOPPED</Text>}
+          {!rec.isRunning && <Text style={{ fontSize: 10, color: 'var(--text-quaternary)' }}>{t('fleet.stoppedLabel')}</Text>}
         </Space>
       ),
     },
     {
-      title: 'Mode', key: 'mode', width: 120,
+      title: t('fleet.colMode'), key: 'mode', width: 120,
       render: (_, rec) => (
         <Space size={4}>
           <StatusBadge
@@ -265,7 +265,7 @@ export const FleetPage: React.FC = () => {
       ),
     },
     {
-      title: 'Position', key: 'position', width: 210,
+      title: t('fleet.colPosition'), key: 'position', width: 185,
       render: (_, rec) => (
         <Text style={{ fontSize: 12, fontFamily: 'var(--font-mono, monospace)', whiteSpace: 'nowrap' }}>
           {rec.posX?.toFixed(2)}, {rec.posY?.toFixed(2)} · θ {rec.posTheta?.toFixed(2)}
@@ -274,22 +274,23 @@ export const FleetPage: React.FC = () => {
       ),
     },
     {
-      title: 'Battery', dataIndex: 'batteryLevel', key: 'battery', width: 120,
+      title: t('fleet.colBattery'), dataIndex: 'batteryLevel', key: 'battery', width: 145,
       sorter: (a, b) => (a.batteryLevel ?? 0) - (b.batteryLevel ?? 0),
       render: (v: number, rec) => (
         <Flex align="center" gap={8}>
           <Progress
             percent={Math.round(v ?? 0)}
             size="small"
-            style={{ width: 72, margin: 0 }}
+            style={{ width: 64, margin: 0, flexShrink: 0 }}
             strokeColor={(v ?? 0) > 50 ? 'var(--success-color)' : (v ?? 0) > 20 ? 'var(--warning-color)' : 'var(--error-color)'}
           />
-          {rec.isCharging && <Tooltip title="Charging"><Text style={{ fontSize: 11, color: 'var(--info-color)' }}>⚡</Text></Tooltip>}
+          <Text className="numeric" style={{ fontSize: 12, minWidth: 34 }}>{Math.round(v ?? 0)}%</Text>
+          {rec.isCharging && <Tooltip title={t('fleet.charging')}><Text style={{ fontSize: 11, color: 'var(--info-color)' }}>⚡</Text></Tooltip>}
         </Flex>
       ),
     },
     {
-      title: 'Order', dataIndex: 'orderId', key: 'order', width: 170,
+      title: t('fleet.colOrder'), dataIndex: 'orderId', key: 'order', width: 150,
       render: (v: string, rec) => v
         ? (
           <Tooltip title={`${v} #${rec.orderUpdateId}`}>
@@ -301,16 +302,34 @@ export const FleetPage: React.FC = () => {
         : <Text type="secondary" style={{ fontSize: 12 }}>—</Text>,
     },
     {
-      title: 'Errors', dataIndex: 'errorCount', key: 'errors', width: 80, align: 'center',
+      title: t('fleet.colErrors'), dataIndex: 'errorCount', key: 'errors', width: 72, align: 'center',
       render: (v: number) => v > 0
         ? <StatusBadge variant="error" text={String(v)} dot={false} />
         : <Text type="secondary">—</Text>,
     },
     {
-      title: 'Actions', key: 'actions', width: 170, align: 'right',
+      title: t('fleet.colConformance'), key: 'conformance', width: 92, align: 'center',
+      render: (_, rec) => {
+        const info = conformanceByAgv.get(rec.id);
+        if (!info || info.total === 0) return <Text type="secondary" style={{ fontSize: 12 }}>—</Text>;
+        return (
+          <Tooltip title={t('fleet.conformanceBadge', { count: info.total })}>
+            <Tag
+              color={info.errors > 0 ? 'red' : 'gold'}
+              style={{ cursor: 'pointer', marginInlineEnd: 0 }}
+              onClick={() => { setConformanceFilterAgv(rec.id); setConformanceOpen(true); }}
+            >
+              {info.total}
+            </Tag>
+          </Tooltip>
+        );
+      },
+    },
+    {
+      title: t('fleet.colActions'), key: 'actions', width: 170, align: 'right',
       render: (_, rec) => (
         <Space size={4} align="center">
-          <Tooltip title={rec.isRunning ? 'Stop' : 'Start'}>
+          <Tooltip title={t('fleet.actStartStop')}>
             <Switch
               size="small"
               checked={rec.isRunning}
@@ -318,7 +337,7 @@ export const FleetPage: React.FC = () => {
               onChange={(checked) => runBulk(`sw_${rec.id}`, () => checked ? startAgv(rec.id) : stopAgv(rec.id))}
             />
           </Tooltip>
-          <Tooltip title="Lift (pick load)">
+          <Tooltip title={t('fleet.actLift')}>
             <Button
               type="text" size="small"
               icon={<VerticalAlignTopOutlined />}
@@ -327,7 +346,7 @@ export const FleetPage: React.FC = () => {
               onClick={() => runBulk(`lift_${rec.id}`, () => liftAgv(rec.id))}
             />
           </Tooltip>
-          <Tooltip title="Lower (drop load)">
+          <Tooltip title={t('fleet.actLower')}>
             <Button
               type="text" size="small"
               icon={<VerticalAlignBottomOutlined />}
@@ -336,7 +355,7 @@ export const FleetPage: React.FC = () => {
               onClick={() => runBulk(`lower_${rec.id}`, () => lowerAgv(rec.id))}
             />
           </Tooltip>
-          <Tooltip title="Control">
+          <Tooltip title={t('fleet.actControl')}>
             <Button type="text" size="small" icon={<ControlOutlined />} onClick={() => navigate(`/fleet/${rec.id}/control`)} />
           </Tooltip>
           <Dropdown
@@ -344,16 +363,16 @@ export const FleetPage: React.FC = () => {
             placement="bottomRight"
             menu={{
               items: [
-                { key: 'edit', label: 'Edit', icon: <EditOutlined />, onClick: () => { setEditingAgv(rec); setModalOpen(true); } },
-                { key: 'control', label: 'Control', icon: <ControlOutlined />, onClick: () => navigate(`/fleet/${rec.id}/control`) },
+                { key: 'edit', label: t('fleet.actEdit'), icon: <EditOutlined />, onClick: () => { setEditingAgv(rec); setModalOpen(true); } },
+                { key: 'control', label: t('fleet.actControl'), icon: <ControlOutlined />, onClick: () => navigate(`/fleet/${rec.id}/control`) },
                 { type: 'divider' },
                 {
-                  key: 'delete', label: 'Delete', icon: <DeleteOutlined />, danger: true,
+                  key: 'delete', label: t('fleet.actDelete'), icon: <DeleteOutlined />, danger: true,
                   onClick: () => Modal.confirm({
-                    title: `Delete AGV "${rec.serialNumber}"?`,
-                    content: 'This stops the simulated AGV and removes it from the fleet.',
+                    title: t('fleet.deleteOneTitle', { name: rec.serialNumber }),
+                    content: t('fleet.deleteOneContent'),
                     okButtonProps: { danger: true },
-                    okText: 'Delete',
+                    okText: t('common.delete'),
                     onOk: () => deleteAgv(rec.id),
                   }),
                 },
@@ -366,7 +385,7 @@ export const FleetPage: React.FC = () => {
       ),
     },
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  ], [navigate, busy, startAgv, stopAgv, liftAgv, lowerAgv, deleteAgv]);
+  ], [navigate, busy, startAgv, stopAgv, liftAgv, lowerAgv, deleteAgv, t, conformanceByAgv]);
 
   const handleApplyAll = async (values: ApplyAllValues, scope: 'selected' | 'all') => {
     const ids = scope === 'selected' ? selectedIds : undefined;
@@ -397,61 +416,130 @@ export const FleetPage: React.FC = () => {
         style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
         styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } }}
       >
-        {/* Filter bar */}
-        <Flex align="center" gap={10} wrap style={{ padding: '10px 16px', borderBottom: '1px solid var(--border-color)', flexShrink: 0 }}>
+        {/* Toolbar gộp filter + fleet actions trong một hàng — không lặp status
+            (đã có ở SystemStatusStrip) và không tốn thêm một hàng riêng */}
+        <Flex align="center" gap={8} wrap style={{ padding: '8px 12px', borderBottom: '1px solid var(--border-color)', flexShrink: 0 }}>
           <Input
+            ref={searchRef}
             allowClear
             prefix={<SearchOutlined style={{ color: 'var(--text-quaternary)' }} />}
-            placeholder="Search serial / manufacturer…"
+            suffix={<span className="kbd-hint" title={t('fleet.searchHint')}>/</span>}
+            placeholder={t('fleet.searchPlaceholder')}
             value={searchText}
             onChange={(e) => setSearchText(e.target.value)}
-            style={{ width: 220 }}
+            style={{ flex: '1 1 210px', maxWidth: 420, minWidth: 0 }}
           />
           <Select<StatusFilter>
             value={statusFilter}
             onChange={setStatusFilter}
             style={{ width: 130 }}
             options={[
-              { value: 'all', label: 'All status' },
-              { value: 'online', label: 'Online' },
-              { value: 'offline', label: 'Offline' },
-              { value: 'driving', label: 'Driving' },
-              { value: 'error', label: 'Error' },
-              { value: 'low', label: 'Low battery' },
-              { value: 'stopped', label: 'Stopped' },
+              { value: 'all', label: t('fleet.allStatus') },
+              { value: 'online', label: t('fleet.f.online') },
+              { value: 'offline', label: t('fleet.f.offline') },
+              { value: 'driving', label: t('fleet.f.driving') },
+              { value: 'error', label: t('fleet.f.error') },
+              { value: 'low', label: t('fleet.f.lowBattery') },
+              { value: 'stopped', label: t('fleet.f.stopped') },
             ]}
           />
           <Select
             allowClear
             showSearch
-            placeholder="Map"
+            placeholder={t('fleet.map')}
             value={mapFilter}
             onChange={setMapFilter}
             options={mapOptions}
-            style={{ width: 160 }}
+            style={{ width: 140 }}
           />
           <Space size={6} wrap>
-            <StatusBadge variant="success" text={`${statsView.online} online`} dot={false} />
-            {statsView.offline > 0 && <StatusBadge variant="warning" text={`${statsView.offline} offline`} dot={false} />}
-            {stats.errors > 0 && <StatusBadge variant="error" text={`${stats.errors} error${stats.errors > 1 ? 's' : ''}`} dot={false} />}
+            {statsView.offline > 0 && <StatusBadge variant="warning" text={t('fleet.offlineBadge', { count: statsView.offline })} dot={false} />}
+            {stats.errors > 0 && <StatusBadge variant="error" text={t('fleet.errorBadge', { count: stats.errors })} dot={false} />}
           </Space>
           {(searchText || statusFilter !== 'all' || mapFilter) && (
             <Button size="small" type="text" onClick={() => { setSearchText(''); setMapFilter(undefined); setStatusFilter('all'); }}>
-              Clear filters
+              {t('fleet.clearFilters')}
             </Button>
           )}
+          <Divider type="vertical" style={{ height: 24 }} />
+          <Button size="small" icon={<PlayCircleOutlined />} loading={busy === 'startAll'}
+            onClick={() => runBulk('startAll', () => startMany())}>
+            {t('fleet.startAll')}
+          </Button>
+          <Popconfirm
+            title={t('fleet.stopAllConfirm')} description={t('fleet.stopAllDesc')} okText={t('fleet.stopAll')}
+            onConfirm={() => runBulk('stopAll', () => stopMany())}
+          >
+            <Button size="small" danger icon={<StopOutlined />} loading={busy === 'stopAll'}>{t('fleet.stopAll')}</Button>
+          </Popconfirm>
+          <Tooltip title={t('fleet.liftAllTitle')}>
+            <Button size="small" icon={<VerticalAlignTopOutlined />} loading={busy === 'liftAll'}
+              onClick={() => runBulk('liftAll', () => liftMany())}>
+              {t('fleet.liftAll')}
+            </Button>
+          </Tooltip>
+          <Tooltip title={t('fleet.refillTitle')}>
+            <Button size="small" icon={<PercentageOutlined />} loading={busy === 'batteryAll'}
+              onClick={() => runBulk('batteryAll', () => refillBatteryMany())}>
+              {t('fleet.refillBattery')}
+            </Button>
+          </Tooltip>
+          <Tooltip title={t('fleet.applyAllTitle')}>
+            <Button size="small" icon={<SettingOutlined />} onClick={() => setApplyAllOpen(true)}>
+              {t('fleet.applyAll')}
+            </Button>
+          </Tooltip>
+          <Dropdown
+            trigger={['click']}
+            menu={{
+              items: [
+                { key: 'bulk-create', label: t('fleet.bulkCreate'), icon: <AppstoreAddOutlined />, onClick: () => setBulkOpen(true) },
+                { key: 'import', label: t('fleet.importCsv'), icon: <ImportOutlined />, onClick: () => setImportOpen(true) },
+                { key: 'export', label: t('fleet.exportCsv'), icon: <ExportOutlined />, onClick: () => exportFleetCsv(filteredRef.current) },
+                { type: 'divider' },
+                {
+                  key: 'delete-all', label: t('fleet.deleteAll'), icon: <DeleteOutlined />, danger: true,
+                  onClick: () => Modal.confirm({
+                    title: t('fleet.deleteAllTitle'),
+                    content: t('fleet.deleteAllContent', { count: agvs.length }),
+                    okButtonProps: { danger: true },
+                    okText: t('fleet.deleteAllOk'),
+                    onOk: () => deleteMany(),
+                  }),
+                },
+              ],
+            }}
+          >
+            <Button size="small" icon={<MoreOutlined />}>{t('fleet.more')}</Button>
+          </Dropdown>
+          <Button type="primary" icon={<PlusOutlined />}
+            onClick={() => { setEditingAgv(null); setModalOpen(true); }}>
+            {t('fleet.addAgv')}
+          </Button>
         </Flex>
         {stats.errors > 0 && (
           <Flex align="center" gap={8} className="inline-banner-row">
-            <StatusBadge variant="error" text="Error" dot={false} />
-            <Text style={{ fontSize: 12 }}>{stats.errors} AGV(s) in error state — open control page to inspect and clear errors.</Text>
+            <StatusBadge variant="error" text={t('fleet.errorLabel')} dot={false} />
+            <Text style={{ fontSize: 12 }}>{t('fleet.errorBanner', { count: stats.errors })}</Text>
+          </Flex>
+        )}
+        {conformanceFindings.length > 0 && (
+          <Flex
+            align="center"
+            gap={8}
+            className="inline-banner-row"
+            style={{ cursor: 'pointer' }}
+            onClick={() => navigate('/conformance')}
+          >
+            <StatusBadge variant="error" text={t('fleet.colConformance')} dot={false} />
+            <Text style={{ fontSize: 12 }}>{t('fleet.conformanceBanner', { count: conformanceFindings.length })}</Text>
           </Flex>
         )}
 
         {/* Batch bar khi có selection */}
         {selectedIds.length > 0 && (
           <Flex align="center" gap={10} style={{ padding: '8px 16px', background: 'var(--primary-bg)', borderBottom: '1px solid var(--primary-border)', flexShrink: 0 }}>
-            <Text strong style={{ fontSize: 13, color: 'var(--primary-color)' }}>{selectedIds.length} selected</Text>
+            <Text strong style={{ fontSize: 13, color: 'var(--primary-color)' }}>{t('fleet.selectedCount', { count: selectedIds.length })}</Text>
             <Button
               size="small"
               icon={<PlayCircleOutlined />}
@@ -459,7 +547,7 @@ export const FleetPage: React.FC = () => {
               loading={busy === 'startSel'}
               onClick={() => runBulk('startSel', () => startMany(selectedIds))}
             >
-              Start
+              {t('common.start')}
             </Button>
             <Button
               size="small"
@@ -469,7 +557,7 @@ export const FleetPage: React.FC = () => {
               loading={busy === 'stopSel'}
               onClick={() => runBulk('stopSel', () => stopMany(selectedIds))}
             >
-              Stop
+              {t('common.stop')}
             </Button>
             <Button
               size="small"
@@ -477,7 +565,7 @@ export const FleetPage: React.FC = () => {
               loading={busy === 'liftSel'}
               onClick={() => runBulk('liftSel', () => liftMany(selectedIds))}
             >
-              Lift
+              {t('fleet.lift')}
             </Button>
             <Button
               size="small"
@@ -485,17 +573,17 @@ export const FleetPage: React.FC = () => {
               loading={busy === 'lowerSel'}
               onClick={() => runBulk('lowerSel', () => lowerMany(selectedIds))}
             >
-              Lower
+              {t('fleet.lower')}
             </Button>
             <Popconfirm
-              title={`Delete ${selectedIds.length} AGV(s)?`}
-              okText="Delete"
+              title={t('fleet.deleteSelectedConfirm', { count: selectedIds.length })}
+              okText={t('common.delete')}
               okButtonProps={{ danger: true }}
               onConfirm={() => runBulk('deleteSel', () => deleteMany(selectedIds))}
             >
-              <Button size="small" danger type="text" icon={<DeleteOutlined />} loading={busy === 'deleteSel'}>Delete</Button>
+              <Button size="small" danger type="text" icon={<DeleteOutlined />} loading={busy === 'deleteSel'}>{t('common.delete')}</Button>
             </Popconfirm>
-            <Button size="small" type="text" icon={<ClearOutlined />} onClick={() => setSelectedKeys([])}>Clear</Button>
+            <Button size="small" type="text" icon={<ClearOutlined />} onClick={() => setSelectedKeys([])}>{t('common.clear')}</Button>
           </Flex>
         )}
 
@@ -504,8 +592,8 @@ export const FleetPage: React.FC = () => {
             dataSource={filteredAgvs}
             columns={columns}
             rowKey="id"
-            size="middle"
-            scroll={{ x: 1020, y: tableY }}
+            size="small"
+            scroll={{ x: 960, y: tableY }}
             rowSelection={{
               selectedRowKeys: selectedKeys,
               onChange: setSelectedKeys,
@@ -515,9 +603,9 @@ export const FleetPage: React.FC = () => {
               pageSize: 20,
               showSizeChanger: true,
               pageSizeOptions: ['10', '20', '50', '100'],
-              showTotal: (total) => `Total: ${total} AGVs`,
+              showTotal: (total) => t('fleet.totalAgvs', { total }),
             }}
-            locale={{ emptyText: agvs.length === 0 ? 'No AGVs yet — add one with Add AGV or Bulk Create' : 'No AGVs match current filters' }}
+            locale={{ emptyText: agvs.length === 0 ? t('fleet.emptyNone') : t('fleet.emptyNoMatch') }}
           />
         </div>
       </SectionCard>
@@ -538,6 +626,70 @@ export const FleetPage: React.FC = () => {
         onClose={() => setApplyAllOpen(false)}
         onSubmit={handleApplyAll}
       />
+      <Modal
+        open={conformanceOpen}
+        onCancel={() => setConformanceOpen(false)}
+        footer={null}
+        width={860}
+        title={t('fleet.conformanceTitle')}
+      >
+        {conformanceFilterAgv && (
+          <Flex justify="space-between" align="center" style={{ marginBottom: 8 }}>
+            <Text type="secondary" style={{ fontSize: 12 }}>{conformanceFilterAgv}</Text>
+            <Button size="small" type="link" onClick={() => setConformanceFilterAgv(null)}>
+              {t('fleet.clearFilters')}
+            </Button>
+          </Flex>
+        )}
+        {conformanceVisible.length === 0 ? (
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('fleet.conformanceEmpty')} />
+        ) : (
+          <div style={{ maxHeight: '60vh', overflowY: 'auto' }}>
+            {conformanceVisible.map((f, index) => (
+              <div
+                key={`${f.agvId}-${f.ruleId}-${f.observedAtUtc}-${index}`}
+                style={{
+                  padding: '8px 10px',
+                  marginBottom: 6,
+                  borderRadius: 6,
+                  border: '1px solid var(--border-color)',
+                }}
+              >
+                <Space wrap size={6}>
+                  <Tag color={findingSeverityColor(f.severity)} style={{ marginInlineEnd: 0 }}>{f.severity}</Tag>
+                  <Text code style={{ fontSize: 11 }}>{f.ruleId}</Text>
+                  <Button
+                    type="link"
+                    size="small"
+                    style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                    onClick={() => { setConformanceOpen(false); navigate(`/fleet/${f.agvId}/control`); }}
+                  >
+                    {f.serialNumber}
+                  </Button>
+                  {f.orderId && (
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      order={f.orderId}#{f.orderUpdateId ?? '?'}
+                    </Text>
+                  )}
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    {new Date(f.observedAtUtc).toLocaleTimeString()}
+                  </Text>
+                </Space>
+                <div style={{ marginTop: 3 }}>
+                  <Text style={{ fontSize: 12 }}>{f.message}</Text>
+                </div>
+                {(f.expected || f.actual) && (
+                  <div style={{ marginTop: 2 }}>
+                    <Text type="secondary" style={{ fontSize: 11 }}>
+                      expected: {f.expected ?? '-'} · actual: {f.actual ?? '-'}
+                    </Text>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
     </div>
   );
 };

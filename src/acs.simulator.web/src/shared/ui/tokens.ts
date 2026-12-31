@@ -16,13 +16,13 @@ export const UI_TOKENS = {
   borderRadiusMd: 8,
   borderRadiusLg: 10,
 
-  fontFamilySans: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+  fontFamilySans: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans JP", "Yu Gothic UI", "Hiragino Kaku Gothic ProN", "Helvetica Neue", Arial, sans-serif',
   fontFamilyMono: '"JetBrains Mono", "Fira Code", Consolas, "Courier New", monospace',
 } as const;
 
 // Light (slate) — giống ACS
 export const LIGHT_COLORS = {
-  bgLayout: '#F8FAFC',
+  bgLayout: '#E9EEF4',
   bgContainer: '#FFFFFF',
   bgElevated: '#FFFFFF',
   textMain: '#0F172A',

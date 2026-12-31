@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useCallback } from 'react';
 import nipplejs from 'nipplejs';
 import type { JoystickManager, JoystickOutputData } from 'nipplejs';
+import { useLanguage } from '../../../contexts/LanguageContext';
 
 interface Props {
   onMove: (throttle: number, steering: number) => void;
@@ -9,6 +10,7 @@ interface Props {
 }
 
 export const VirtualJoystick: React.FC<Props> = ({ onMove, onEnd, disabled }) => {
+  const { t } = useLanguage();
   const containerRef = useRef<HTMLDivElement>(null);
   const managerRef = useRef<JoystickManager | null>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -81,16 +83,16 @@ export const VirtualJoystick: React.FC<Props> = ({ onMove, onEnd, disabled }) =>
         }}
       />
       <div style={{ position: 'absolute', top: 0, left: '50%', transform: 'translateX(-50%)', fontSize: 12, color: '#8fb8ff' }}>
-        Forward
+        {t('panel.forward')}
       </div>
       <div style={{ position: 'absolute', bottom: 0, left: '50%', transform: 'translateX(-50%)', fontSize: 12, color: '#ffb86b' }}>
-        Reverse
+        {t('panel.reverse')}
       </div>
       <div style={{ position: 'absolute', left: 0, top: '50%', transform: 'translateY(-50%)', fontSize: 12, color: '#9fdc9f' }}>
-        Turn Left
+        {t('panel.turnLeft')}
       </div>
       <div style={{ position: 'absolute', right: 0, top: '50%', transform: 'translateY(-50%)', fontSize: 12, color: '#9fdc9f' }}>
-        Turn Right
+        {t('panel.turnRight')}
       </div>
     </div>
   );

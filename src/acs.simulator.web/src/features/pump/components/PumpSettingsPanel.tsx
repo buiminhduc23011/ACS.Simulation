@@ -5,6 +5,7 @@ import { ApiOutlined, CloudSyncOutlined } from '@ant-design/icons';
 import { SectionCard } from '../../../shared/ui/SectionCard';
 import type { IPumpSnapshot, IWorkflowSummary } from '../../../types/pump';
 import { WorkflowPicker } from './WorkflowPicker';
+import { useLanguage } from '../../../contexts/LanguageContext';
 
 const { Text } = Typography;
 
@@ -25,6 +26,7 @@ export const PumpSettingsPanel: React.FC<Props> = ({
   state, cfgForm, busy, active, workflows, selectedIds,
   onSaveConfig, onLoadWorkflows, onSaveIds,
 }) => {
+  const { t } = useLanguage();
   const handleSave = async () => {
     const values = await cfgForm.validateFields();
     const ok = await onSaveConfig(values);
@@ -33,7 +35,7 @@ export const PumpSettingsPanel: React.FC<Props> = ({
 
   return (
     <Flex vertical gap={12} className="full-height-column">
-      <SectionCard title={<><ApiOutlined /> ACS Connection</>} uiVariant="compact">
+      <SectionCard title={<><ApiOutlined /> {t('pump.acsConnection')}</>} uiVariant="compact">
         <Form
           form={cfgForm}
           layout="vertical"
@@ -45,16 +47,16 @@ export const PumpSettingsPanel: React.FC<Props> = ({
           }}
         >
           <Flex gap={12} wrap>
-            <Form.Item name="baseUrl" label="ACS Base URL" style={{ flex: 2, minWidth: 240, marginBottom: 12 }}>
+            <Form.Item name="baseUrl" label={t('pump.acsBaseUrl')} style={{ flex: 2, minWidth: 240, marginBottom: 12 }}>
               <Input placeholder={state?.baseUrl ?? 'http://127.0.0.1:9051'} />
             </Form.Item>
-            <Form.Item name="apiKey" label="API Key (X-ACS-API-Key)" style={{ flex: 2, minWidth: 240, marginBottom: 12 }}>
-              <Input.Password placeholder={state?.hasApiKey ? '(saved — enter to replace)' : 'enter key'} autoComplete="off" />
+            <Form.Item name="apiKey" label={t('pump.apiKey')} style={{ flex: 2, minWidth: 240, marginBottom: 12 }}>
+              <Input.Password placeholder={state?.hasApiKey ? t('pump.apiKeySaved') : t('pump.apiKeyEnter')} autoComplete="off" />
             </Form.Item>
-            <Form.Item name="intervalSeconds" label="Interval (s, ≥1)" style={{ width: 140, marginBottom: 12 }}>
+            <Form.Item name="intervalSeconds" label={t('pump.interval')} style={{ width: 140, marginBottom: 12 }}>
               <InputNumber min={1} max={3600} style={{ width: '100%' }} />
             </Form.Item>
-            <Form.Item name="targetRunning" label="Max running" style={{ width: 150, marginBottom: 12 }}>
+            <Form.Item name="targetRunning" label={t('pump.maxRunning')} style={{ width: 150, marginBottom: 12 }}>
               <InputNumber min={0} max={1000} style={{ width: '100%' }} />
             </Form.Item>
           </Flex>

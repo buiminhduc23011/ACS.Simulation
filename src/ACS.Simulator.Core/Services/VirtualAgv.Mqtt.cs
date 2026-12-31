@@ -36,26 +36,48 @@ public partial class VirtualAgv
             {
                 _logger.LogInformation("AGV {SerialNumber} received order on topic {Topic}",
                     _config.SerialNumber, topic);
-                var order = JsonSerializer.Deserialize<Vda5050Order>(payload);
+
+                Vda5050Order? order;
+                try
+                {
+                    order = JsonSerializer.Deserialize<Vda5050Order>(payload);
+                }
+                catch (JsonException ex)
+                {
+                    var parseFindings = _conformanceTracker.OnMalformedMessage(
+                        "order", ex.Message, _timeProvider.GetUtcNow().UtcDateTime);
+                    LogConformanceFindings(parseFindings, "order");
+                    RecordInboundMqttMessage("order", topic, payload, accepted: false,
+                        note: $"Rejected: malformed JSON ({ex.Message})", findings: parseFindings);
+                    return;
+                }
+
                 if (order != null)
                 {
+                    var conformanceFindings = _conformanceTracker.OnOrderMessage(
+                        topic, order, _timeProvider.GetUtcNow().UtcDateTime);
+                    LogConformanceFindings(conformanceFindings, "order");
+
                     var ignoredManual = IsManualOperatingModeFromSnapshot();
                     var safetyActionSummary = string.Join(", ", (order.Nodes ?? [])
                         .SelectMany(node => node.Actions ?? [])
                         .Where(action => string.Equals(action.ActionType, AcsNodeActionType.DisableSafetyFront, StringComparison.OrdinalIgnoreCase) ||
                                          string.Equals(action.ActionType, AcsNodeActionType.DisableSafetyRear, StringComparison.OrdinalIgnoreCase))
                         .Select(action => action.ActionType));
+                    var conformanceSummary = FormatConformanceSummary(conformanceFindings);
                     RecordInboundMqttMessage(
                         "order",
                         topic,
                         payload,
                         accepted: !ignoredManual,
-                        note: ignoredManual
+                        note: (ignoredManual
                             ? $"Ignored: operatingMode=MANUAL (orderId={order.OrderId}, updateId={order.OrderUpdateId})"
                             : $"orderId={order.OrderId}, updateId={order.OrderUpdateId}, nodes={order.Nodes?.Count ?? 0}, edges={order.Edges?.Count ?? 0}" +
                               (string.IsNullOrWhiteSpace(safetyActionSummary)
                                   ? string.Empty
-                                  : $", safety actions={safetyActionSummary}"));
+                                  : $", safety actions={safetyActionSummary}")) +
+                              $", {conformanceSummary}",
+                        findings: conformanceFindings);
 
                     if (ignoredManual)
                     {
@@ -79,7 +101,11 @@ public partial class VirtualAgv
                 }
                 else
                 {
-                    RecordInboundMqttMessage("order", topic, payload, accepted: false, note: "Deserialize returned null");
+                    var nullFindings = _conformanceTracker.OnMalformedMessage(
+                        "order", "Deserialize returned null", _timeProvider.GetUtcNow().UtcDateTime);
+                    LogConformanceFindings(nullFindings, "order");
+                    RecordInboundMqttMessage("order", topic, payload, accepted: false,
+                        note: "Deserialize returned null", findings: nullFindings);
                 }
             }
             else if (topic == InstantActionsTopic)
@@ -91,18 +117,26 @@ public partial class VirtualAgv
                     var instantActions = JsonSerializer.Deserialize<Vda5050InstantActions>(payload);
                     if (instantActions?.Actions is not { Count: > 0 })
                     {
+                        var emptyFindings = Vda5050ConformanceChecks.ValidateInstantActions(
+                            instantActions, _timeProvider.GetUtcNow().UtcDateTime);
+                        LogConformanceFindings(emptyFindings, "instantActions");
                         RecordInboundMqttMessage(
                             "instantActions",
                             topic,
                             payload,
                             accepted: false,
-                            note: "Rejected: expected a non-empty actions array");
+                            note: "Rejected: expected a non-empty actions array",
+                            findings: emptyFindings);
                         _logger.LogError(
                             "AGV {SerialNumber} rejected instantActions payload on topic {Topic}: expected a non-empty actions array.",
                             _config.SerialNumber,
                             topic);
                         return;
                     }
+
+                    var iaConformanceFindings = _conformanceTracker.OnInstantActionsMessage(
+                        topic, instantActions, _timeProvider.GetUtcNow().UtcDateTime);
+                    LogConformanceFindings(iaConformanceFindings, "instantActions");
 
                     var actionSummary = string.Join(", ",
                         instantActions.Actions.Select(a => $"{a.ActionType}({a.ActionId})"));
@@ -111,7 +145,8 @@ public partial class VirtualAgv
                         topic,
                         payload,
                         accepted: true,
-                        note: actionSummary);
+                        note: actionSummary + ", " + FormatConformanceSummary(iaConformanceFindings),
+                        findings: iaConformanceFindings);
 
                     // Chỉ cancelOrder và E-stop được hủy action đang chạy; startPause chỉ dừng movement.
                     var hasCancelOrder = false;
@@ -138,12 +173,17 @@ public partial class VirtualAgv
                 }
                 catch (JsonException ex) when (PayloadUsesLegacyInstantActionsProperty(payload))
                 {
+                    var legacyFindings = _conformanceTracker.OnMalformedMessage(
+                        "instantActions", "legacy instantActions body property; expected actions",
+                        _timeProvider.GetUtcNow().UtcDateTime);
+                    LogConformanceFindings(legacyFindings, "instantActions");
                     RecordInboundMqttMessage(
                         "instantActions",
                         topic,
                         payload,
                         accepted: false,
-                        note: "Rejected: legacy instantActions body property; expected actions");
+                        note: "Rejected: legacy instantActions body property; expected actions",
+                        findings: legacyFindings);
                     _logger.LogError(
                         ex,
                         "AGV {SerialNumber} rejected legacy instantActions body property on topic {Topic}; expected actions.",
@@ -152,12 +192,16 @@ public partial class VirtualAgv
                 }
                 catch (JsonException ex)
                 {
+                    var malformedFindings = _conformanceTracker.OnMalformedMessage(
+                        "instantActions", ex.Message, _timeProvider.GetUtcNow().UtcDateTime);
+                    LogConformanceFindings(malformedFindings, "instantActions");
                     RecordInboundMqttMessage(
                         "instantActions",
                         topic,
                         payload,
                         accepted: false,
-                        note: $"Rejected: malformed JSON ({ex.Message})");
+                        note: $"Rejected: malformed JSON ({ex.Message})",
+                        findings: malformedFindings);
                     _logger.LogError(
                         ex,
                         "AGV {SerialNumber} rejected malformed instantActions payload on topic {Topic}.",
@@ -263,5 +307,39 @@ public partial class VirtualAgv
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Ghi kết quả kiểm tra VDA5050 ra log để đọc trực tiếp trong logs/simulator-*.log:
+    /// PASS khi sạch, FAIL kèm ruleId/severity/expected/actual khi có vi phạm.
+    /// </summary>
+    private void LogConformanceFindings(IReadOnlyList<ConformanceFinding> findings, string topicType)
+    {
+        if (findings.Count == 0)
+        {
+            _logger.LogInformation(
+                "[VDA5050][PASS] {Serial} {TopicType}: không có vi phạm",
+                _config.SerialNumber, topicType);
+            return;
+        }
+
+        foreach (var f in findings)
+        {
+            _logger.LogWarning(
+                "[VDA5050][{Severity}] {RuleId} {Serial} {TopicType} order={OrderId}#{UpdateId}: {Message} | expected={Expected} | actual={Actual}",
+                f.Severity, f.RuleId, _config.SerialNumber, topicType,
+                f.OrderId ?? "-", f.OrderUpdateId?.ToString() ?? "-",
+                f.Message, f.Expected ?? "-", f.Actual ?? "-");
+        }
+    }
+
+    private static string FormatConformanceSummary(IReadOnlyList<ConformanceFinding> findings)
+    {
+        if (findings.Count == 0) return "VDA5050 2.0 OK";
+        var errors = findings.Count(f => string.Equals(f.Severity, "ERROR", StringComparison.OrdinalIgnoreCase) ||
+                                         string.Equals(f.Severity, "FATAL", StringComparison.OrdinalIgnoreCase) ||
+                                         string.Equals(f.Severity, "CRITICAL", StringComparison.OrdinalIgnoreCase));
+        var warnings = findings.Count - errors;
+        return $"VDA5050: {errors} lỗi, {warnings} cảnh báo";
     }
 }

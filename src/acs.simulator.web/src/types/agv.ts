@@ -80,6 +80,46 @@ export interface IScreenNotification {
   expiresAtUtc?: string | null;
 }
 
+export interface IConformanceFinding {
+  ruleId: string;
+  severity: 'INFO' | 'WARNING' | 'ERROR' | 'FATAL' | string;
+  message: string;
+  orderId?: string | null;
+  orderUpdateId?: number | null;
+  expected?: string | null;
+  actual?: string | null;
+  observedAtUtc: string;
+}
+
+export interface IFleetConformanceFinding extends IConformanceFinding {
+  agvId: string;
+  serialNumber: string;
+  incidentId?: string | null;
+}
+
+export interface IConformanceIncidentPayload {
+  timestamp: string;
+  topicType: string;
+  topic: string;
+  payload: string;
+  accepted: boolean;
+  note?: string | null;
+}
+
+export interface IConformanceIncident {
+  incidentId: string;
+  agvId: string;
+  serialNumber: string;
+  capturedAtUtc: string;
+  current: IConformanceIncidentPayload;
+  previousSameTopic?: IConformanceIncidentPayload | null;
+  operatingMode?: string | null;
+  orderId?: string | null;
+  orderUpdateId?: number | null;
+  lastNodeId?: string | null;
+  lastNodeSequenceId?: number | null;
+}
+
 /** ACS → AGV MQTT payload captured by simulator for control-page debug. */
 export interface IInboundMqttMessage {
   timestamp: string;
@@ -88,6 +128,7 @@ export interface IInboundMqttMessage {
   payload: string;
   accepted: boolean;
   note?: string | null;
+  findings?: IConformanceFinding[];
 }
 
 export interface IAgvState {

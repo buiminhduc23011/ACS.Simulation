@@ -4,5 +4,5 @@ export interface AgvPanelProps {
   agv: ISimAgv;
   id: string;
   loading: string | null;
-  run: (key: string, fn: () => Promise<void>) => Promise<void>;
+  run: (key: string, fn: () => Promise<void>, successMsg?: string) => Promise<void>;
 }

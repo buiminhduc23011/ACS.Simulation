@@ -58,7 +58,24 @@ public partial class VirtualAgv
             CurrentActionId: ResolveCurrentAction()?.ActionId,
             CurrentActionType: ResolveCurrentAction()?.ActionType,
             CurrentActionStatus: ResolveCurrentAction()?.ActionStatus,
-            StateUpdatedAtUtc: _timeProvider.GetUtcNow().UtcDateTime);
+            StateUpdatedAtUtc: _timeProvider.GetUtcNow().UtcDateTime,
+            PositionInitialized: position?.PositionInitialized ?? true,
+            HasPendingOrder: state.NodeStates.Count > 0 || state.EdgeStates.Count > 0 ||
+                state.ActionStates.Any(a => a.ActionStatus is not ("FINISHED" or "FAILED")));
+    }
+
+    private AgvRuntimeInfo GetConformanceRuntimeInfo()
+    {
+        var snapshot = _snapshot;
+        if (snapshot is null) return AgvRuntimeInfo.Unknown;
+        return new AgvRuntimeInfo(
+            snapshot.OperatingMode,
+            snapshot.PositionInitialized,
+            snapshot.HasPendingOrder,
+            snapshot.OrderId,
+            snapshot.OrderUpdateId,
+            snapshot.LastNodeId,
+            snapshot.LastNodeSequenceId);
     }
 
     private string ResolveCurrentNodeId()

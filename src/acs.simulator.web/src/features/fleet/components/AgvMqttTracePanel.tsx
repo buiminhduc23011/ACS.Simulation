@@ -3,8 +3,9 @@ import {
   Badge, Button, Descriptions, Empty, Flex, Input, Modal, Space, Switch, Tabs, Tag, Tooltip, Typography, message,
 } from 'antd';
 import { ApiOutlined, CopyOutlined, PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined } from '@ant-design/icons';
-import type { IInboundMqttMessage } from '../../../types/agv';
+import type { IConformanceFinding, IInboundMqttMessage } from '../../../types/agv';
 import { SectionCard } from '../../../shared/ui/SectionCard';
+import { useLanguage } from '../../../contexts/LanguageContext';
 import { StatusBadge } from '../../../shared/ui/StatusBadge';
 
 const { Text, Paragraph } = Typography;
@@ -30,6 +31,34 @@ function formatTime(ts: string): string {
     return ts;
   }
 }
+
+function severityColor(severity: string): string {
+  const upper = severity.toUpperCase();
+  if (upper === 'ERROR' || upper === 'FATAL' || upper === 'CRITICAL') return 'red';
+  if (upper === 'WARNING') return 'gold';
+  return 'blue';
+}
+
+const ConformanceFindingsList: React.FC<{ findings: IConformanceFinding[] }> = ({ findings }) => (
+  <Space direction="vertical" size={4} style={{ width: '100%' }}>
+    {findings.map((f, index) => (
+      <div key={`${f.ruleId}-${index}`} style={{ fontSize: 12 }}>
+        <Space wrap size={4}>
+          <Tag color={severityColor(f.severity)} style={{ marginInlineEnd: 0 }}>{f.severity}</Tag>
+          <Text code style={{ fontSize: 11 }}>{f.ruleId}</Text>
+          <Text>{f.message}</Text>
+        </Space>
+        {(f.expected || f.actual) && (
+          <div style={{ color: 'var(--text-secondary)', marginTop: 2 }}>
+            {f.expected && <span>expected: <Text code style={{ fontSize: 11 }}>{f.expected}</Text></span>}
+            {f.expected && f.actual && <span> · </span>}
+            {f.actual && <span>actual: <Text code style={{ fontSize: 11 }}>{f.actual}</Text></span>}
+          </div>
+        )}
+      </div>
+    ))}
+  </Space>
+);
 
 function extractDebugSafetyActions(payload: string): { nodeId: string; label: string }[] {
   try {
@@ -57,6 +86,7 @@ interface Props {
 export const AgvMqttTracePanel: React.FC<Props> = ({
   id, manufacturer, serialNumber, fetchInboundMessages, fetchOutboundState,
 }) => {
+  const { t } = useLanguage();
   const [inboundMessages, setInboundMessages] = useState<IInboundMqttMessage[]>([]);
   const [outboundState, setOutboundState] = useState<Record<string, unknown> | null>(null);
   const [modalMessage, setModalMessage] = useState<IInboundMqttMessage | null>(null);
@@ -101,6 +131,12 @@ export const AgvMqttTracePanel: React.FC<Props> = ({
     ? extractDebugSafetyActions(modalMessage.payload)
     : [];
 
+  const allFindings = useMemo(
+    () => inboundMessages.flatMap((msg) =>
+      (msg.findings ?? []).map((finding) => ({ finding, msg }))),
+    [inboundMessages],
+  );
+
   const copyJson = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -112,11 +148,11 @@ export const AgvMqttTracePanel: React.FC<Props> = ({
 
   return (
     <SectionCard
-      title={<Space><ApiOutlined /> MQTT Monitor</Space>}
+      title={<Space><ApiOutlined /> {t('panel.mqttMonitor')}</Space>}
       style={{ marginBottom: 16 }}
       extra={
         <Space size={6}>
-          <Tooltip title={paused ? 'Resume polling' : 'Pause polling'}>
+          <Tooltip title={paused ? t('panel.resumePolling') : t('panel.pausePolling')}>
             <Button
               size="small"
               type="text"
@@ -124,7 +160,7 @@ export const AgvMqttTracePanel: React.FC<Props> = ({
               onClick={() => setPaused((v) => !v)}
             />
           </Tooltip>
-          <Tooltip title="Refresh now">
+          <Tooltip title={t('panel.refreshNow')}>
             <Button size="small" type="text" icon={<ReloadOutlined />} onClick={() => void load()} />
           </Tooltip>
         </Space>
@@ -146,7 +182,7 @@ export const AgvMqttTracePanel: React.FC<Props> = ({
                   <Input
                     allowClear
                     size="small"
-                    placeholder="Filter topic / note / payload..."
+                    placeholder={t('panel.mqttFilter')}
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                     style={{ flex: 1 }}
@@ -190,6 +226,91 @@ export const AgvMqttTracePanel: React.FC<Props> = ({
                         {msg.note && (
                           <div style={{ marginTop: 4 }}>
                             <Text style={{ fontSize: 12 }}>{msg.note}</Text>
+                          </div>
+                        )}
+                        {(msg.topicType === 'order' || msg.topicType === 'instantActions') && (
+                          <div style={{ marginTop: 4 }}>
+                            {(msg.findings ?? []).length === 0 ? (
+                              <Tag color="green" style={{ marginInlineEnd: 0 }}>VDA5050 2.0 OK</Tag>
+                            ) : (
+                              <Space wrap size={4}>
+                                <Tag color="red" style={{ marginInlineEnd: 0 }}>
+                                  {(msg.findings ?? []).length} VDA5050 finding(s)
+                                </Tag>
+                                {(msg.findings ?? []).map((f, fIndex) => (
+                                  <Tooltip key={`${f.ruleId}-${fIndex}`} title={f.message}>
+                                    <Tag color={severityColor(f.severity)} style={{ marginInlineEnd: 0 }}>
+                                      {f.ruleId}
+                                    </Tag>
+                                  </Tooltip>
+                                ))}
+                              </Space>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            ),
+          },
+          {
+            key: 'vda5050',
+            label: (
+              <span>
+                VDA5050 2.0 <Badge count={allFindings.length} size="small" color={allFindings.length > 0 ? '#ff4d4f' : '#52c41a'} showZero />
+              </span>
+            ),
+            children: (
+              <>
+                <Paragraph type="secondary" style={{ marginBottom: 12, fontSize: 12 }}>
+                  Kết quả kiểm tra tự động các order / instantActions ACS gửi xuống AGV này theo luật VDA5050 2.0
+                  (orderUpdateId, anchor, released, sequence, edge chain, headerId, action...).
+                </Paragraph>
+                {allFindings.length === 0 ? (
+                  <Empty
+                    image={Empty.PRESENTED_IMAGE_SIMPLE}
+                    description="Chưa có vi phạm VDA5050 trên các message gần đây"
+                  />
+                ) : (
+                  <div style={{ maxHeight: 360, overflowY: 'auto' }}>
+                    {allFindings.map(({ finding, msg }, index) => (
+                      <div
+                        key={`${msg.timestamp}-${finding.ruleId}-${index}`}
+                        style={{
+                          padding: '8px 10px',
+                          marginBottom: 6,
+                          borderRadius: 6,
+                          border: '1px solid var(--border-color)',
+                        }}
+                      >
+                        <Space wrap size={4} style={{ marginBottom: 4 }}>
+                          <Tag color={severityColor(finding.severity)} style={{ marginInlineEnd: 0 }}>
+                            {finding.severity}
+                          </Tag>
+                          <Text code style={{ fontSize: 11 }}>{finding.ruleId}</Text>
+                          <Text type="secondary" style={{ fontSize: 11 }}>{formatTime(msg.timestamp)}</Text>
+                          {finding.orderId && (
+                            <Text type="secondary" style={{ fontSize: 11 }}>
+                              order={finding.orderId}#{finding.orderUpdateId ?? '?'}
+                            </Text>
+                          )}
+                          <Button
+                            size="small"
+                            type="link"
+                            style={{ padding: 0, height: 'auto', fontSize: 11 }}
+                            onClick={() => setModalMessage(msg)}
+                          >
+                            xem payload
+                          </Button>
+                        </Space>
+                        <div><Text style={{ fontSize: 12 }}>{finding.message}</Text></div>
+                        {(finding.expected || finding.actual) && (
+                          <div style={{ marginTop: 2 }}>
+                            <Text type="secondary" style={{ fontSize: 11 }}>
+                              expected: {finding.expected ?? '-'} · actual: {finding.actual ?? '-'}
+                            </Text>
                           </div>
                         )}
                       </div>
@@ -285,6 +406,15 @@ export const AgvMqttTracePanel: React.FC<Props> = ({
                 </Descriptions.Item>
               )}
               <Descriptions.Item label="Time">{modalMessage.timestamp}</Descriptions.Item>
+              {(modalMessage.topicType === 'order' || modalMessage.topicType === 'instantActions') && (
+                <Descriptions.Item label="VDA5050 2.0">
+                  {(modalMessage.findings ?? []).length === 0 ? (
+                    <Tag color="green">OK — không phát hiện vi phạm</Tag>
+                  ) : (
+                    <ConformanceFindingsList findings={modalMessage.findings ?? []} />
+                  )}
+                </Descriptions.Item>
+              )}
             </Descriptions>
             <Flex justify="flex-end" style={{ marginBottom: 8 }}>
               <Button size="small" icon={<CopyOutlined />} onClick={() => void copyJson(formatJsonPayload(modalMessage.payload))}>

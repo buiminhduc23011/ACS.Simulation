@@ -101,6 +101,11 @@ public partial class VirtualAgv : IVirtualAgv
     private const int MaxInboundMqttMessages = 50;
     private readonly object _inboundMessagesLock = new();
     private readonly LinkedList<InboundMqttMessage> _inboundMessages = new();
+    private const int MaxConformanceFindings = 200;
+    private readonly LinkedList<ConformanceFinding> _conformanceFindings = new();
+    private readonly Dictionary<string, InboundMqttMessage> _lastInboundByTopicType = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Message, DateTime At)> _stateCheckReported = new(StringComparer.Ordinal);
+    private readonly OrderConformanceTracker _conformanceTracker;
 
     private volatile ScreenNotification? _activeNotification;
 
@@ -114,6 +119,9 @@ public partial class VirtualAgv : IVirtualAgv
     public string SerialNumber => _config.SerialNumber;
     public string IpAddress    => _config.IpAddress;
     public string MacAddress   => _config.MacAddress;
+
+    /// <summary>Phát mỗi khi phát hiện vi phạm VDA5050 (message ACS gửi xuống hoặc self-check state).</summary>
+    public event Action<ConformanceFinding, ConformanceIncidentContext?>? ConformanceFindingRecorded;
     public bool IsConnected    => _mqttClient?.IsConnected ?? false;
     public bool IsRunning      => _isRunning;
     public bool IsHoldingActions => _holdActions;
@@ -160,6 +168,9 @@ public partial class VirtualAgv : IVirtualAgv
 
             _mapIdMappings[mapping.SourceMapId.Trim()] = mapping.TargetMapId.Trim();
         }
+
+        _conformanceTracker = new OrderConformanceTracker(
+            config.SerialNumber, config.Manufacturer, runtimeInfoProvider: GetConformanceRuntimeInfo);
 
         _currentX = config.InitialPosition.X;
         _currentY = config.InitialPosition.Y;
@@ -234,7 +245,8 @@ public partial class VirtualAgv : IVirtualAgv
         _mqttConnection = new MqttConnectionManager(
             _mqttClient, config, mqttConfig, logger, _timeProvider, GetNextHeaderId, OnMessageReceived, () => _isRunning);
         _statePublisher = new StatePublisher(
-            _mqttClient, StateTopic, VisualizationTopic, logger, _timeProvider, GetNextHeaderId);
+            _mqttClient, StateTopic, VisualizationTopic, logger, _timeProvider, GetNextHeaderId,
+            onStateValidated: ReportStateConformance);
 
         _commandChannel = CreateCommandChannel();
         _snapshot = CaptureSnapshot();

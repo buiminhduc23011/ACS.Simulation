@@ -3,6 +3,7 @@ import { Flex, Form, Switch, Tabs, Typography } from 'antd';
 import { SectionCard } from '../../../shared/ui/SectionCard';
 import { StatusBadge } from '../../../shared/ui/StatusBadge';
 import { useLayoutStore } from '../../../store/layoutStore';
+import { useLanguage } from '../../../contexts/LanguageContext';
 import { usePumpMonitor } from '../hooks/usePumpMonitor';
 import { PumpStatusBanner } from '../components/PumpStatusBanner';
 import { PumpMetrics } from '../components/PumpMetrics';
@@ -42,6 +43,7 @@ export const PumpPage: React.FC = () => {
   })();
 
   const totalStarts = state?.runtimes.reduce((s, r) => s + r.startedCount, 0) ?? 0;
+  const { t } = useLanguage();
   const setHeaderLeft = useLayoutStore((s) => s.setHeaderLeft);
   const setHeaderRight = useLayoutStore((s) => s.setHeaderRight);
   const runningCount = state?.runningCount ?? 0;
@@ -54,13 +56,13 @@ export const PumpPage: React.FC = () => {
   useEffect(() => {
     setHeaderLeft(
       <Flex align="center" gap={10} style={{ minWidth: 0 }}>
-        <Text strong style={{ fontSize: 15, whiteSpace: 'nowrap' }}>Workflow Pump</Text>
-        <StatusBadge variant="neutral" text={`${wfCount} workflows`} dot={false} />
-        <StatusBadge variant="neutral" text={`${totalStarts} starts`} dot={false} />
+        <Text strong style={{ fontSize: 15, whiteSpace: 'nowrap' }}>{t('pump.title')}</Text>
+        <StatusBadge variant="neutral" text={t('pump.workflowsBadge', { count: wfCount })} dot={false} />
+        <StatusBadge variant="neutral" text={t('pump.startsBadge', { count: totalStarts })} dot={false} />
       </Flex>,
     );
     return () => setHeaderLeft(null);
-  }, [setHeaderLeft, wfCount, totalStarts]);
+  }, [setHeaderLeft, wfCount, totalStarts, t]);
 
   useEffect(() => {
     setHeaderRight(
@@ -68,8 +70,8 @@ export const PumpPage: React.FC = () => {
         checked={pumpEnabled}
         loading={busy === 'toggle'}
         onChange={(checked) => void toggleEnabled(checked)}
-        checkedChildren="ON"
-        unCheckedChildren="OFF"
+        checkedChildren={t('pump.on')}
+        unCheckedChildren={t('pump.off')}
       />,
     );
     return () => setHeaderRight(null);
@@ -83,13 +85,13 @@ export const PumpPage: React.FC = () => {
       items={[
         {
           key: 'monitor',
-          label: 'Monitor',
+          label: t('pump.monitor'),
           children: (
             <Flex vertical gap={12} className="full-height-column">
               <PumpStatusBanner state={state} pumpEnabled={pumpEnabled} nextTick={nextTick} />
               <PumpMetrics state={state} />
               <SectionCard
-                title={`Pumped workflows${wfCount ? ` (${wfCount})` : ''}`}
+                title={t('pump.pumpedWorkflows', { count: wfCount })}
                 noPadding
                 style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
                 styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } }}
@@ -108,10 +110,10 @@ export const PumpPage: React.FC = () => {
         },
         {
           key: 'events',
-          label: `Event log${state?.events.length ? ` (${state.events.length})` : ''}`,
+          label: `${t('pump.eventLog')}${state?.events.length ? ` (${state.events.length})` : ''}`,
           children: (
             <SectionCard
-              title="Event log"
+              title={t('pump.eventLog')}
               noPadding
               className="full-height-card"
               styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '8px 16px' } }}
@@ -122,7 +124,7 @@ export const PumpPage: React.FC = () => {
         },
         {
           key: 'settings',
-          label: 'Settings',
+          label: t('pump.settingsTab'),
           children: (
             <PumpSettingsPanel
               state={state}

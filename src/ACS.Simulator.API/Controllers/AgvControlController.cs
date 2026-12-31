@@ -111,7 +111,7 @@ public class AgvControlController : ControllerBase
         var applied = await _sim.SetOperatingModeAsync(id, req.Mode);
         if (applied is null) return NotFound();
         if (applied == false)
-            return Conflict(new { message = "AGV still has an active order/action — finish or cancel it before switching operating mode" });
+            return Conflict(new { message = "AGV did not respond in time (busy executing an action) — try switching again in a few seconds" });
         return Ok(new { mode = req.Mode });
     }
 

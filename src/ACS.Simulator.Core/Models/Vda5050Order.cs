@@ -7,7 +7,7 @@ namespace ACS.Simulator.API.Core.Models;
 public class Vda5050Order
 {
     [JsonPropertyName("headerId")]
-    public int HeaderId { get; set; }
+    public long HeaderId { get; set; }
 
     [JsonPropertyName("timestamp")]
     public string Timestamp { get; set; } = DateTime.UtcNow.ToString("o");
@@ -172,7 +172,7 @@ public class ActionParameter
 public class Vda5050InstantActions
 {
     [JsonPropertyName("headerId")]
-    public int HeaderId { get; set; }
+    public long HeaderId { get; set; }
 
     [JsonPropertyName("timestamp")]
     public string Timestamp { get; set; } = DateTime.UtcNow.ToString("o");

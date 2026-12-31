@@ -48,7 +48,9 @@ public sealed record VehicleSnapshot(
     string? CurrentActionId = null,
     string? CurrentActionType = null,
     string? CurrentActionStatus = null,
-    DateTime StateUpdatedAtUtc = default)
+    DateTime StateUpdatedAtUtc = default,
+    bool PositionInitialized = true,
+    bool HasPendingOrder = false)
 {
     public bool HasErrors => Errors.Count > 0;
     public bool HasFatalErrors => Errors.Any(e => !string.Equals(e.ErrorLevel, "WARNING", StringComparison.OrdinalIgnoreCase));

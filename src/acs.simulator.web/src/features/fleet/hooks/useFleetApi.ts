@@ -141,6 +141,9 @@ export function useFleetApi() {
   const fetchInboundMessages = useCallback((id: string): Promise<IInboundMqttMessage[]> =>
     controlApi.fetchInboundMessages(id), []);
 
+  const fetchConformanceFindings = useCallback((agvId?: string) =>
+    fleetApi.fetchConformanceFindings(agvId), []);
+
   const fetchOutboundState = useCallback((id: string): Promise<Record<string, unknown> | null> =>
     controlApi.fetchOutboundState(id), []);
 
@@ -217,7 +220,7 @@ export function useFleetApi() {
 
   return {
     fetchFleet, createAgv, updateAgv, deleteAgv, startAgv, stopAgv,
-    setPosition, setBattery, setBatteryConfig, setBatteryDrainConfig, setSpeed, setMotionConfig, setActionsConfig, setOperatingMode, clearOrderState, setActionHold, setOrderEchoDelay, fetchInboundMessages, fetchOutboundState, fetchMapNodes,
+    setPosition, setBattery, setBatteryConfig, setBatteryDrainConfig, setSpeed, setMotionConfig, setActionsConfig, setOperatingMode, clearOrderState, setActionHold, setOrderEchoDelay, fetchInboundMessages, fetchConformanceFindings, fetchOutboundState, fetchMapNodes,
     addError, clearErrors, injectTemplate, liftAgv, lowerAgv, clearLoads, disconnect,
     bulkCreate, startMany, stopMany, deleteMany, importAgvs, refillBatteryMany, liftMany, lowerMany,
     applyMotionToMany, applyActionsToMany, applyBatteryConfigToMany, applyBatteryDrainToMany,

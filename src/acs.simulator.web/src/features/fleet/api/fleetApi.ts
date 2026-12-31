@@ -1,7 +1,7 @@
 import apiClient from '../../../infrastructure/api/apiClient';
 import { ENDPOINTS } from '../../../infrastructure/api/endpoints';
 import type {
-  ISimAgv, ICreateAgvRequest, IBulkCreateRequest, IBulkCreateResult,
+  ISimAgv, ICreateAgvRequest, IBulkCreateRequest, IBulkCreateResult, IFleetConformanceFinding,
 } from '../../../types/agv';
 
 /** Các API thao tác ở cấp fleet; không chứa toast/UI state. */
@@ -9,6 +9,13 @@ export const fleetApi = {
   async fetchFleet(): Promise<ISimAgv[]> {
     const res = await apiClient.get<ISimAgv[]>(ENDPOINTS.agvs.list);
     return res.data;
+  },
+  async fetchConformanceFindings(agvId?: string): Promise<IFleetConformanceFinding[]> {
+    const res = await apiClient.get<IFleetConformanceFinding[]>(
+      ENDPOINTS.conformance.findings,
+      agvId ? { params: { agvId } } : undefined,
+    );
+    return res.data ?? [];
   },
   async createAgv(req: ICreateAgvRequest): Promise<void> {
     await apiClient.post(ENDPOINTS.agvs.create, req);

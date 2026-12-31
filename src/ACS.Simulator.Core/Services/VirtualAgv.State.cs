@@ -63,9 +63,49 @@ public partial class VirtualAgv
 
     private string BuildStatePublishKey() => StateSnapshotBuilder.BuildPublishKey(_currentState);
 
+    private void ReportConformanceTimeouts()
+    {
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        var findings = _conformanceTracker.CheckPendingTimeouts(now);
+        foreach (var finding in findings)
+        {
+            _logger.LogWarning(
+                "[VDA5050][{Severity}] {RuleId} {Serial}: {Message} | expected={Expected} | actual={Actual}",
+                finding.Severity, finding.RuleId, _config.SerialNumber,
+                finding.Message, finding.Expected ?? "-", finding.Actual ?? "-");
+            try { ConformanceFindingRecorded?.Invoke(finding, null); }
+            catch { /* observer lỗi không được chặn publish state */ }
+        }
+    }
+
+    /// <summary>Self-check state trước khi publish; chỉ báo finding khi có lỗi, dedupe 5 phút/rule.</summary>
+    private void ReportStateConformance(Vda5050State state)
+    {
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        var findings = Vda5050StateConformanceChecks.ValidateState(state, now);
+        if (findings.Count == 0) return;
+
+        foreach (var finding in findings)
+        {
+            if (_stateCheckReported.TryGetValue(finding.RuleId, out var previous) &&
+                previous.Message == finding.Message &&
+                now - previous.At < TimeSpan.FromMinutes(5))
+                continue;
+
+            _stateCheckReported[finding.RuleId] = (finding.Message, now);
+            _logger.LogWarning(
+                "[VDA5050][STATE][{Severity}] {RuleId} {Serial}: {Message} | expected={Expected} | actual={Actual}",
+                finding.Severity, finding.RuleId, _config.SerialNumber,
+                finding.Message, finding.Expected ?? "-", finding.Actual ?? "-");
+            try { ConformanceFindingRecorded?.Invoke(finding, null); }
+            catch { /* observer lỗi không được chặn publish state */ }
+        }
+    }
+
     private async Task PublishStateAsync(bool immediate)
     {
         SyncOrderStates();
+        ReportConformanceTimeouts();
         if (!_mqttClient.IsConnected) return;
 
         var now = _timeProvider.GetUtcNow().UtcDateTime;

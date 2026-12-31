@@ -18,6 +18,7 @@ public sealed class StatePublisher
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
     private readonly Func<int> _nextHeaderId;
+    private readonly Action<Vda5050State>? _onStateValidated;
 
     private DateTime _lastStatePublishAt = DateTime.MinValue;
     private string _lastStatePublishKey = string.Empty;
@@ -30,7 +31,8 @@ public sealed class StatePublisher
         string visualizationTopic,
         ILogger logger,
         TimeProvider timeProvider,
-        Func<int> nextHeaderId)
+        Func<int> nextHeaderId,
+        Action<Vda5050State>? onStateValidated = null)
     {
         _mqttClient = mqttClient;
         _stateTopic = stateTopic;
@@ -38,6 +40,7 @@ public sealed class StatePublisher
         _logger = logger;
         _timeProvider = timeProvider;
         _nextHeaderId = nextHeaderId;
+        _onStateValidated = onStateValidated;
     }
 
     public async Task<bool> PublishStateAsync(Vda5050State state, bool immediate)
@@ -53,6 +56,7 @@ public sealed class StatePublisher
         {
             state.HeaderId = _nextHeaderId();
             state.Timestamp = now.ToString("o");
+            try { _onStateValidated?.Invoke(state); } catch { /* self-check không được chặn publish */ }
 
             var json = JsonSerializer.Serialize(state);
             var message = new MqttApplicationMessageBuilder()

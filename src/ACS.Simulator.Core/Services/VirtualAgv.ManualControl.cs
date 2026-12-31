@@ -217,8 +217,9 @@ public partial class VirtualAgv
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_commandChannel.Writer.TryWrite(new SetOperatingModeCmd(mode, completion))) return false;
 
-        // Loop có thể kẹt trong action dài — giới hạn chờ thay vì treo caller.
-        try { return await completion.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
+        // Loop có thể kẹt trong action dài (PICK/DROP, held action…) — chờ đủ lâu
+        // để lệnh được xử lý thay vì báo fail giả trong khi xe đang bận.
+        try { return await completion.Task.WaitAsync(TimeSpan.FromSeconds(20)); }
         catch (TimeoutException) { return false; }
     }
     public void ClearOrderState()
@@ -278,13 +279,23 @@ public partial class VirtualAgv
         }
     }
 
+    /// <inheritdoc/>
+    public IReadOnlyList<ConformanceFinding> GetRecentConformanceFindings()
+    {
+        lock (_inboundMessagesLock)
+        {
+            return _conformanceFindings.ToList();
+        }
+    }
+
     /// <summary>Giữ bản tin MQTT gốc để xem trên màn hình điều khiển.</summary>
     private void RecordInboundMqttMessage(
         string topicType,
         string topic,
         string payload,
         bool accepted,
-        string? note = null)
+        string? note = null,
+        IReadOnlyList<ConformanceFinding>? findings = null)
     {
         var entry = new InboundMqttMessage
         {
@@ -293,8 +304,13 @@ public partial class VirtualAgv
             Topic = topic,
             Payload = payload,
             Accepted = accepted,
-            Note = note
+            Note = note,
+            Findings = findings?.ToList() ?? new List<ConformanceFinding>()
         };
+
+        InboundMqttMessage? previousSameTopic = null;
+        if (entry.Findings.Count > 0)
+            _lastInboundByTopicType.TryGetValue(topicType, out previousSameTopic);
 
         lock (_inboundMessagesLock)
         {
@@ -303,6 +319,40 @@ public partial class VirtualAgv
             {
                 _inboundMessages.RemoveLast();
             }
+
+            foreach (var finding in entry.Findings)
+            {
+                _conformanceFindings.AddFirst(finding);
+                while (_conformanceFindings.Count > MaxConformanceFindings)
+                {
+                    _conformanceFindings.RemoveLast();
+                }
+            }
+        }
+
+        _lastInboundByTopicType[topicType] = entry;
+
+        if (entry.Findings.Count == 0) return;
+
+        var snapshot = _snapshot;
+        var incident = new ConformanceIncidentContext(
+            IncidentId: Guid.NewGuid().ToString("N")[..12],
+            CapturedAtUtc: entry.Timestamp,
+            Current: new ConformanceIncidentPayload(
+                entry.Timestamp.ToString("o"), entry.TopicType, entry.Topic, entry.Payload, entry.Accepted, entry.Note),
+            PreviousSameTopic: previousSameTopic is null ? null : new ConformanceIncidentPayload(
+                previousSameTopic.Timestamp.ToString("o"), previousSameTopic.TopicType, previousSameTopic.Topic,
+                previousSameTopic.Payload, previousSameTopic.Accepted, previousSameTopic.Note),
+            OperatingMode: snapshot?.OperatingMode,
+            OrderId: snapshot?.OrderId,
+            OrderUpdateId: snapshot?.OrderUpdateId,
+            LastNodeId: snapshot?.LastNodeId,
+            LastNodeSequenceId: snapshot?.LastNodeSequenceId);
+
+        foreach (var finding in entry.Findings)
+        {
+            try { ConformanceFindingRecorded?.Invoke(finding, incident); }
+            catch { /* observer lỗi không được làm hỏng MQTT ingress */ }
         }
     }
     public async Task<int> ClearLoadsAsync()

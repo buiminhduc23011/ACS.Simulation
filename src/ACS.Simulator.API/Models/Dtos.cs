@@ -1,3 +1,5 @@
+using ACS.Simulator.API.Core.Models;
+
 namespace ACS.Simulator.API.Models;
 
 public record AgvMapMappingDto(
@@ -138,7 +140,38 @@ public record InboundMqttMessageDto(
     string Topic,
     string Payload,
     bool Accepted,
-    string? Note
+    string? Note,
+    List<ConformanceFinding> Findings
+);
+
+/// <summary>Finding VDA5050 gắn thêm AGV để hiển thị/tổng hợp ở cấp fleet.</summary>
+public record FleetConformanceFindingDto(
+    string AgvId,
+    string SerialNumber,
+    string RuleId,
+    string Severity,
+    string Message,
+    string? OrderId,
+    int? OrderUpdateId,
+    string? Expected,
+    string? Actual,
+    DateTime ObservedAtUtc,
+    string? IncidentId = null
+);
+
+/// <summary>Incident raw payload lưu kèm finding để điều tra.</summary>
+public record FleetConformanceIncidentDto(
+    string IncidentId,
+    string AgvId,
+    string SerialNumber,
+    DateTime CapturedAtUtc,
+    ConformanceIncidentPayload Current,
+    ConformanceIncidentPayload? PreviousSameTopic,
+    string? OperatingMode,
+    string? OrderId,
+    int? OrderUpdateId,
+    string? LastNodeId,
+    int? LastNodeSequenceId
 );
 
 public record AgvStateDto(

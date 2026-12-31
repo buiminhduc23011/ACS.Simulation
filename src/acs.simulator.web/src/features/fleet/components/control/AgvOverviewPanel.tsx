@@ -4,6 +4,7 @@ import { DeleteOutlined, DisconnectOutlined, ThunderboltOutlined } from '@ant-de
 import { SectionCard } from '../../../../shared/ui/SectionCard';
 import { StatusBadge } from '../../../../shared/ui/StatusBadge';
 import { useFleetApi } from '../../hooks/useFleetApi';
+import { useLanguage } from '../../../../contexts/LanguageContext';
 import type { ISimAgv } from '../../../../types/agv';
 import type { AgvPanelProps } from './types';
 
@@ -31,6 +32,7 @@ function describeActivity(agv: ISimAgv): string {
 
 /** Overview/Status panel: what the AGV is doing now + mode/hold/debug controls. */
 export const AgvOverviewPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, run }) => {
+  const { t } = useLanguage();
   const { setOperatingMode, clearOrderState, setActionHold, setOrderEchoDelay, disconnect } = useFleetApi();
   const [echoDelaySec, setEchoDelaySec] = useState<number>(agv.orderEchoDelaySeconds && agv.orderEchoDelaySeconds > 0 ? agv.orderEchoDelaySeconds : 5);
   const [, setNowTick] = useState(0);
@@ -46,7 +48,7 @@ export const AgvOverviewPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, ru
 
   return (
     <SectionCard
-      title="Overview / Status"
+      title={t('panel.overview')}
       style={{ marginBottom: 16 }}
       extra={<StatusBadge status={agv.status} />}
     >
@@ -72,29 +74,29 @@ export const AgvOverviewPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, ru
 
         <div className="metric-grid">
           <div className="metric-tile">
-            <div className="stat-title">Order</div>
+            <div className="stat-title">{t('panel.order')}</div>
             <Text className="metric-value metric-value-sm" ellipsis={{ tooltip: orders }}>{orders}</Text>
           </div>
           <div className="metric-tile">
-            <div className="stat-title">Node</div>
+            <div className="stat-title">{t('panel.node')}</div>
             <Text className="metric-value metric-value-sm">{agv.currentNodeId || agv.mapId || '—'}</Text>
           </div>
           <div className="metric-tile">
-            <div className="stat-title">Action</div>
+            <div className="stat-title">{t('panel.action')}</div>
             <Text className="metric-value metric-value-sm">
               {agv.currentActionType ? `${agv.currentActionType} · ${agv.currentActionStatus ?? '—'}` : 'None'}
             </Text>
           </div>
           <div className="metric-tile">
-            <div className="stat-title">Speed</div>
+            <div className="stat-title">{t('panel.speed')}</div>
             <Text className="metric-value">{planarSpeed.toFixed(2)} <span className="metric-unit">m/s</span></Text>
           </div>
           <div className="metric-tile">
-            <div className="stat-title">Battery</div>
+            <div className="stat-title">{t('control.battery')}</div>
             <Text className="metric-value">{Math.round(agv.batteryLevel ?? 0)}<span className="metric-unit">%{agv.isCharging ? ' ⚡' : ''}</span></Text>
           </div>
           <div className="metric-tile">
-            <div className="stat-title">State age</div>
+            <div className="stat-title">{t('panel.stateAge')}</div>
             <Text className="metric-value metric-value-sm">{formatAge(agv.stateUpdatedAtUtc)}</Text>
           </div>
         </div>
@@ -103,7 +105,7 @@ export const AgvOverviewPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, ru
 
         <Flex align="center" justify="space-between" gap={8} wrap>
           <Flex align="center" gap={8}>
-            <Text className="stat-title" style={{ width: 52 }}>Mode</Text>
+            <Text className="stat-title" style={{ width: 52 }}>{t('panel.mode')}</Text>
             <StatusBadge variant={isManual ? 'warning' : 'info'} text={agv.operatingMode ?? 'AUTOMATIC'} />
           </Flex>
           <Space size={6}>
@@ -112,7 +114,7 @@ export const AgvOverviewPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, ru
               size="small"
               checked={isManual}
               loading={loading === 'mode'}
-              onChange={(checked) => run('mode', () => setOperatingMode(id, checked ? 'MANUAL' : 'AUTOMATIC'))}
+              onChange={(checked) => run('mode', () => setOperatingMode(id, checked ? 'MANUAL' : 'AUTOMATIC'), checked ? t('control.modeManual') : t('control.modeAuto'))}
             />
             <Text type="secondary" style={{ fontSize: 11 }}>MANUAL</Text>
           </Space>
@@ -120,8 +122,8 @@ export const AgvOverviewPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, ru
 
         <Flex align="center" justify="space-between" gap={8}>
           <div>
-            <Text className="stat-title">Action hold</Text>
-            <div><Text type="secondary" style={{ fontSize: 11 }}>Keep PICK / DROP / WAIT at WAITING</Text></div>
+            <Text className="stat-title">{t('panel.actionHold')}</Text>
+            <div><Text type="secondary" style={{ fontSize: 11 }}>{t('panel.actionHoldNote')}</Text></div>
           </div>
           <Switch
             size="small"
@@ -132,8 +134,8 @@ export const AgvOverviewPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, ru
         </Flex>
 
         <Flex align="center" gap={8} wrap>
-          <Text className="stat-title" style={{ width: 52 }}>Stall (s)</Text>
-          <Tooltip title="Simulate network stall: accept order but echo state after N seconds">
+          <Text className="stat-title" style={{ width: 72, flexShrink: 0 }}>{t('panel.stall')}</Text>
+          <Tooltip title={t('panel.stallTooltip')}>
             <InputNumber
               size="small"
               min={0}
@@ -150,7 +152,7 @@ export const AgvOverviewPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, ru
             loading={loading === 'echo-delay'}
             onClick={() => run('echo-delay', () => setOrderEchoDelay(id, echoDelaySec))}
           >
-            Simulate stall
+            {t('panel.simulateStall')}
           </Button>
           {echoDelayActive && (
             <>
@@ -162,7 +164,7 @@ export const AgvOverviewPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, ru
                 loading={loading === 'echo-delay-off'}
                 onClick={() => run('echo-delay-off', () => setOrderEchoDelay(id, 0))}
               >
-                Disable
+                {t('panel.disable')}
               </Button>
             </>
           )}
@@ -172,30 +174,30 @@ export const AgvOverviewPanel: React.FC<AgvPanelProps> = ({ agv, id, loading, ru
 
         <Flex gap={8} wrap>
           <Popconfirm
-            title="Clear order state?"
-            description="Removes orderId / orderUpdateId from the published state."
-            okText="Clear"
+            title={t('panel.clearOrder')}
+            description={t('panel.clearOrderDesc')}
+            okText={t('common.clear')}
             okButtonProps={{ danger: true }}
             onConfirm={() => run('clear-order', () => clearOrderState(id))}
           >
             <Button size="small" danger icon={<DeleteOutlined />} loading={loading === 'clear-order'} disabled={!agv.orderId}>
-              Clear order
+              {t('panel.clearOrderBtn')}
             </Button>
           </Popconfirm>
           <Popconfirm
-            title="Force disconnect for 30s?"
-            description="Simulates a temporary MQTT outage, then auto-reconnects."
-            okText="Disconnect"
+            title={t('panel.forceDisconnect')}
+            description={t('panel.disconnectDesc')}
+            okText={t('panel.disconnectOk')}
             okButtonProps={{ danger: true }}
             onConfirm={() => run('disc', () => disconnect(id))}
           >
             <Button size="small" icon={<DisconnectOutlined />} loading={loading === 'disc'} disabled={!agv.isConnected}>
-              Disconnect 30s
+              {t('panel.disconnect30')}
             </Button>
           </Popconfirm>
-          <Tooltip title="Battery charging is driven by the startCharging instant action / battery config.">
+          <Tooltip title={t('panel.chargingNote')}>
             <Button size="small" icon={<ThunderboltOutlined />} disabled>
-              {agv.isCharging ? 'Charging' : 'Not charging'}
+              {agv.isCharging ? t('panel.chargingBtn') : t('panel.notCharging')}
             </Button>
           </Tooltip>
         </Flex>

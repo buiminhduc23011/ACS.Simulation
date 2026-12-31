@@ -59,6 +59,9 @@ public interface IVirtualAgv : IDisposable
     /// <summary>Recent MQTT order / instantActions / notifications payloads received from ACS (debug).</summary>
     IReadOnlyList<InboundMqttMessage> GetRecentInboundMessages();
 
+    /// <summary>Các vi phạm VDA5050 gần đây phát hiện trên message ACS gửi xuống AGV này.</summary>
+    IReadOnlyList<ConformanceFinding> GetRecentConformanceFindings();
+
     // Error management
     Task AddErrorAsync(string errorType, string errorLevel = "WARNING", string? description = null);
     Task<bool> ClearErrorAsync(string errorType);

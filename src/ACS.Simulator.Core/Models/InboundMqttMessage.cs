@@ -11,4 +11,7 @@ public sealed class InboundMqttMessage
     public string Payload { get; init; } = string.Empty;
     public bool Accepted { get; init; }
     public string? Note { get; init; }
+
+    /// <summary>Kết quả kiểm tra VDA5050 2.1 cho message này (rỗng = đạt).</summary>
+    public List<ConformanceFinding> Findings { get; init; } = new();
 }

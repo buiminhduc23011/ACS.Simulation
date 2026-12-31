@@ -5,9 +5,9 @@ import {
   RobotOutlined, CheckCircleOutlined, RocketOutlined, PercentageOutlined,
   WarningOutlined, DisconnectOutlined,
 } from '@ant-design/icons';
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts';
 import { useShallow } from 'zustand/react/shallow';
 import { useFleetStore } from '../../../store/fleetStore';
+import { useLanguage } from '../../../contexts/LanguageContext';
 import { useLayoutStore } from '../../../store/layoutStore';
 import type { AgvStatus, ISimAgv } from '../../../types/agv';
 import { SectionCard } from '../../../shared/ui/SectionCard';
@@ -25,10 +25,11 @@ const STATUS_COLOR: Record<AgvStatus, string> = {
 };
 const STATUS_ORDER: AgvStatus[] = ['DRIVING', 'IDLE', 'CHARGING', 'ERROR', 'OFFLINE'];
 
+// Key phải khớp FleetEventType thật (types/events.ts) — bản cũ dùng key sai nên luôn xanh dương.
 const EVENT_COLORS: Record<string, string> = {
-  ErrorAdded: 'red', ErrorInjected: 'red', Deleted: 'red',
-  Created: 'green', Started: 'green', ErrorsCleared: 'green',
-  Stopped: 'gray', Updated: 'blue',
+  ErrorAdded: 'red', Disconnected: 'red', AgvDeleted: 'red',
+  AgvCreated: 'green', AgvStarted: 'green', ErrorsCleared: 'green',
+  AgvStopped: 'gray', StatusChanged: 'blue', BatteryChanged: 'gold',
 };
 
 export const DashboardPage: React.FC = () => {
@@ -36,16 +37,17 @@ export const DashboardPage: React.FC = () => {
   const agvs = useFleetStore(useShallow((s) => Object.values(s.agvs)));
   const events = useFleetStore((s) => s.events);
   const setHeaderLeft = useLayoutStore((s) => s.setHeaderLeft);
+  const { t } = useLanguage();
 
   useEffect(() => {
     setHeaderLeft(
       <div style={{ lineHeight: 1.2 }}>
-        <div><Text strong style={{ fontSize: 14 }}>Dashboard</Text></div>
-        <Text type="secondary" style={{ fontSize: 11 }}>Simulated fleet overview</Text>
+        <div><Text strong style={{ fontSize: 14 }}>{t('dash.title')}</Text></div>
+        <Text type="secondary" style={{ fontSize: 11 }}>{t('dash.subtitle')}</Text>
       </div>
     );
     return () => setHeaderLeft(null);
-  }, [setHeaderLeft]);
+  }, [setHeaderLeft, t]);
 
   const stats = useMemo(() => {
     const total = agvs.length;
@@ -88,42 +90,46 @@ export const DashboardPage: React.FC = () => {
     [agvs]);
 
   const statCards = [
-    { title: 'Total AGVs', value: stats.total, icon: <RobotOutlined />, color: 'var(--primary-color)', filter: 'all' },
-    { title: 'Online', value: stats.online, icon: <CheckCircleOutlined />, color: 'var(--success-color)', filter: 'online' },
-    { title: 'Driving', value: stats.driving, icon: <RocketOutlined />, color: 'var(--info-color)', filter: 'driving' },
-    { title: 'Errors', value: stats.errors, icon: <WarningOutlined />, color: 'var(--error-color)', filter: 'error' },
-    { title: 'Avg Battery', value: `${stats.avgBattery.toFixed(0)}%`, icon: <PercentageOutlined />, color: 'var(--warning-color)', filter: 'low' },
+    { title: t('dash.total'), value: stats.total, icon: <RobotOutlined />, color: 'var(--primary-color)', filter: 'all', hint: t('dash.totalHint') },
+    { title: t('dash.online'), value: stats.online, icon: <CheckCircleOutlined />, color: 'var(--success-color)', filter: 'online', hint: stats.total ? t('dash.onlineHintOf', { pct: Math.round((stats.online / stats.total) * 100) }) : t('dash.onlineHintEmpty') },
+    { title: t('dash.driving'), value: stats.driving, icon: <RocketOutlined />, color: 'var(--info-color)', filter: 'driving', hint: t('dash.drivingHint') },
+    { title: t('dash.errors'), value: stats.errors, icon: <WarningOutlined />, color: 'var(--error-color)', filter: 'error', hint: stats.errors ? t('dash.errorsHintBad') : t('dash.errorsHintOk') },
+    { title: t('dash.avgBattery'), value: `${stats.avgBattery.toFixed(0)}%`, icon: <PercentageOutlined />, color: 'var(--warning-color)', filter: 'low', hint: t('dash.avgBatteryHint') },
   ];
+
+  const batteryMax = Math.max(1, ...batteryBuckets.map((b) => b.count));
 
   return (
     <div>
-      <Flex gap={16} wrap style={{ marginBottom: 16 }}>
+      <div className="stat-grid">
         {statCards.map((s) => (
           <div
             key={s.title}
             className="stat-card-clickable"
             role="button"
             tabIndex={0}
+            title={t('dash.filterTitle', { title: s.title })}
             onClick={() => navigate(`/fleet?status=${s.filter}`)}
             onKeyDown={(e) => { if (e.key === 'Enter') navigate(`/fleet?status=${s.filter}`); }}
-            style={{ flex: '1 1 160px' }}
           >
-            <SectionCard uiVariant="compact">
+            <SectionCard uiVariant="compact" style={{ height: '100%' }}>
               <Statistic
                 title={<Text className="stat-title">{s.title}</Text>}
                 value={s.value}
                 prefix={<span style={{ color: s.color, marginRight: 4 }}>{s.icon}</span>}
                 valueStyle={{ fontSize: 22, fontWeight: 700, color: 'var(--text-main)' }}
+                className="numeric"
               />
+              <span className="stat-hint">{s.hint}</span>
             </SectionCard>
           </div>
         ))}
-      </Flex>
+      </div>
 
       <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
         <Col xs={24} lg={8}>
-          <SectionCard title="Fleet Status" style={{ height: '100%' }}>
-            {agvs.length === 0 ? <Empty description="No AGVs" image={Empty.PRESENTED_IMAGE_SIMPLE} /> : (
+          <SectionCard title={t('dash.fleetStatus')} style={{ height: '100%' }}>
+            {agvs.length === 0 ? <Empty className="compact-empty" description={t('dash.noAgvsHint')} image={Empty.PRESENTED_IMAGE_SIMPLE} /> : (
               <Flex vertical gap={14}>
                 <Flex style={{ height: 10, borderRadius: 4, overflow: 'hidden', background: 'var(--neutral-bg)' }}>
                   {statusRows.map((r) => (
@@ -151,19 +157,19 @@ export const DashboardPage: React.FC = () => {
         </Col>
 
         <Col xs={24} lg={8}>
-          <SectionCard title="Battery" style={{ height: '100%' }}>
-            {agvs.length === 0 ? <Empty description="No AGVs" image={Empty.PRESENTED_IMAGE_SIMPLE} /> : (
-              <Flex vertical gap={8}>
-                <ResponsiveContainer width="100%" height={110}>
-                  <BarChart data={batteryBuckets} margin={{ top: 0, right: 0, bottom: 0, left: 0 }}>
-                    <XAxis dataKey="range" tick={{ fontSize: 10 }} interval={0} />
-                    <YAxis hide domain={[0, 'dataMax']} />
-                    <Tooltip formatter={(v) => [v, 'AGVs']} />
-                    <Bar dataKey="count" radius={[3, 3, 0, 0]}>
-                      {batteryBuckets.map((b) => <Cell key={b.range} fill={b.color} />)}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
+          <SectionCard title={t('dash.battery')} style={{ height: '100%' }}>
+            {agvs.length === 0 ? <Empty className="compact-empty" description={t('dash.noAgvs')} image={Empty.PRESENTED_IMAGE_SIMPLE} /> : (
+              <Flex vertical gap={10}>
+                {/* Div bars: recharts không resolve CSS var trong SVG fill nên cột bị vô hình */}
+                <div className="battery-chart" role="img" aria-label={t('dash.batteryBucketsAria', { detail: batteryBuckets.map((b) => `${b.range}%: ${b.count}`).join(', ') })}>
+                  {batteryBuckets.map((b) => (
+                    <div key={b.range} className="battery-bar-col" title={t('dash.bucketTooltip', { range: b.range, count: b.count })}>
+                      <span className="battery-bar-count numeric">{b.count > 0 ? b.count : ''}</span>
+                      <div className="battery-bar" style={{ height: `${Math.round((b.count / batteryMax) * 72)}px`, background: b.color, opacity: b.count ? 1 : 0.25 }} />
+                      <span className="battery-bar-label numeric">{b.range}</span>
+                    </div>
+                  ))}
+                </div>
                 <Flex vertical gap={4}>
                   {lowBatteryAgvs.map((a) => (
                     <Flex key={a.id} align="center" gap={8}>
@@ -172,6 +178,7 @@ export const DashboardPage: React.FC = () => {
                         percent={Math.round(a.batteryLevel ?? 0)} size="small" style={{ flex: 1, margin: 0 }}
                         strokeColor={(a.batteryLevel ?? 0) > 50 ? 'var(--success-color)' : (a.batteryLevel ?? 0) > 20 ? 'var(--warning-color)' : 'var(--error-color)'}
                       />
+                      <Text className="numeric" style={{ fontSize: 11, minWidth: 32, textAlign: 'right' }}>{Math.round(a.batteryLevel ?? 0)}%</Text>
                     </Flex>
                   ))}
                 </Flex>
@@ -181,8 +188,8 @@ export const DashboardPage: React.FC = () => {
         </Col>
 
         <Col xs={24} lg={8}>
-          <SectionCard title="Recent Events" style={{ height: '100%' }}>
-            {events.length === 0 ? <Empty description="No events" image={Empty.PRESENTED_IMAGE_SIMPLE} /> : (
+          <SectionCard title={t('dash.recentEvents')} style={{ height: '100%' }}>
+            {events.length === 0 ? <Empty className="compact-empty" description={t('dash.noEvents')} image={Empty.PRESENTED_IMAGE_SIMPLE} /> : (
               <div style={{ maxHeight: 220, overflowY: 'auto' }}>
                 <Timeline
                   items={events.slice(0, 30).map((e) => ({
@@ -193,6 +200,9 @@ export const DashboardPage: React.FC = () => {
                         <Flex align="center" gap={6} wrap>
                           <Text strong style={{ fontSize: 12 }}>{e.agvId}</Text>
                           <StatusBadge variant="neutral" text={e.eventType} dot={false} />
+                          <Text type="secondary" className="numeric" style={{ fontSize: 10 }}>
+                            {new Date(e.timestamp).toLocaleTimeString()}
+                          </Text>
                         </Flex>
                         {e.message && <div style={{ color: 'var(--text-tertiary)', fontSize: 11, marginTop: 2 }}>{e.message}</div>}
                       </div>
@@ -205,9 +215,9 @@ export const DashboardPage: React.FC = () => {
         </Col>
       </Row>
 
-      <SectionCard title={`Active Missions (${missionAgvs.length})`} style={{ marginBottom: 16 }}>
+      <SectionCard title={t('dash.activeMissions', { count: missionAgvs.length })} style={{ marginBottom: 16 }}>
         {missionAgvs.length === 0 ? (
-          <Empty description="No AGV is executing an order" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          <Empty className="compact-empty" description={t('dash.noActiveMission')} image={Empty.PRESENTED_IMAGE_SIMPLE} />
         ) : (
           <Table<ISimAgv>
             size="small"
@@ -217,7 +227,7 @@ export const DashboardPage: React.FC = () => {
             scroll={{ y: 280 }}
             columns={[
               {
-                title: 'AGV', width: 120,
+                title: t('dash.colAgv'), width: 120,
                 render: (_, a) => (
                   <Button type="link" onClick={() => navigate(`/fleet/${a.id}/control`)}
                     style={{ padding: 0, height: 'auto', fontWeight: 600, fontSize: 12, color: 'var(--text-main)' }}>
@@ -226,23 +236,23 @@ export const DashboardPage: React.FC = () => {
                 ),
               },
               {
-                title: 'Order', dataIndex: 'orderId', width: 220,
+                title: t('dash.colOrder'), dataIndex: 'orderId', width: 220,
                 render: (v: string, a) => (
                   <Text style={{ fontSize: 12, fontFamily: 'monospace' }} ellipsis={{ tooltip: v }}>
                     {v} <Text type="secondary" style={{ fontSize: 11 }}>#{a.orderUpdateId ?? 0}</Text>
                   </Text>
                 ),
               },
-              { title: 'Status', width: 110, render: (_, a) => <StatusBadge status={a.status} /> },
+              { title: t('dash.colStatus'), width: 110, render: (_, a) => <StatusBadge status={a.status} /> },
               {
-                title: 'Battery', width: 160,
+                title: t('dash.colBattery'), width: 160,
                 render: (_, a) => (
                   <Progress percent={Math.round(a.batteryLevel ?? 0)} size="small" style={{ width: 110, margin: 0 }}
                     strokeColor={(a.batteryLevel ?? 0) > 50 ? 'var(--success-color)' : (a.batteryLevel ?? 0) > 20 ? 'var(--warning-color)' : 'var(--error-color)'} />
                 ),
               },
               {
-                title: 'Position',
+                title: t('dash.colPosition'),
                 render: (_, a) => (
                   <Text style={{ fontSize: 12, fontFamily: 'monospace' }}>
                     {a.posX?.toFixed(1)}, {a.posY?.toFixed(1)} · {a.mapId || '—'}
@@ -258,7 +268,7 @@ export const DashboardPage: React.FC = () => {
         <Flex align="center" gap={6}>
           <DisconnectOutlined style={{ color: 'var(--text-quaternary)', fontSize: 12 }} />
           <Text style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>
-            {stats.total - stats.online} AGV(s) offline — start them from the Fleet page.
+            {t('dash.offlineNote', { count: stats.total - stats.online })}
           </Text>
         </Flex>
       )}

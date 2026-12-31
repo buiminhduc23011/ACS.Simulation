@@ -2,7 +2,7 @@
   box-sizing: border-box;
 }
 
-/* ── Design tokens (CSS vars) — đồng bộ ACS slate palette ─────────── */
+/* â”€â”€ Design tokens (CSS vars) â€” Ä‘á»“ng bá»™ ACS slate palette â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 :root {
   --primary-color: #2563eb;
   --primary-bg: #eff6ff;
@@ -19,7 +19,7 @@
   --neutral-color: #475569;
   --neutral-bg: #f1f5f9;
 
-  --bg-layout: #f8fafc;
+  --bg-layout: #e9eef4;
   --bg-container: #ffffff;
   --bg-elevated: #ffffff;
   --text-main: #0f172a;
@@ -93,7 +93,7 @@ body,
   background: var(--text-quaternary);
 }
 
-/* ── Status badge pill ────────────────────────────────────────────── */
+/* â”€â”€ Status badge pill â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 .status-badge {
   display: inline-flex;
   align-items: center;
@@ -118,7 +118,7 @@ body,
 .status-badge.error   { background: var(--error-bg);   color: var(--error-color); }
 .status-badge.neutral { background: var(--neutral-bg); color: var(--neutral-color); }
 
-/* ── Stat title (PageHeader) ──────────────────────────────────────── */
+/* â”€â”€ Stat title (PageHeader) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 .stat-title {
   font-size: 11px;
   font-weight: 600;
@@ -128,7 +128,7 @@ body,
   white-space: nowrap;
 }
 
-/* ── Table states ─────────────────────────────────────────────────── */
+/* â”€â”€ Table states â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 .row-error td {
   background: var(--error-bg) !important;
 }
@@ -136,12 +136,12 @@ body,
   opacity: 0.6;
 }
 
-/* ── Section card ─────────────────────────────────────────────────── */
+/* â”€â”€ Section card â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 .section-card {
   border: 1px solid var(--border-color);
 }
 
-/* Batch action bar khi chọn nhiều AGV trong fleet table */
+/* Batch action bar khi chá»n nhiá»u AGV trong fleet table */
 .batch-bar {
   display: flex;
   align-items: center;
@@ -153,8 +153,8 @@ body,
   border: 1px solid var(--primary-border);
 }
 
-/* ── Ant Design overrides ─────────────────────────────────────────── */
-/* Flex cột trên children wrapper để đẩy footer (version) xuống đáy sider. */
+/* â”€â”€ Ant Design overrides â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* Flex cá»™t trĂªn children wrapper Ä‘á»ƒ Ä‘áº©y footer (version) xuá»‘ng Ä‘Ă¡y sider. */
 .app-sider .ant-layout-sider-children {
   display: flex;
   flex-direction: column;
@@ -170,7 +170,7 @@ body,
   font-weight: 600;
 }
 
-/* Tabs full-height — nội dung tab chiếm hết vùng còn lại, pagination neo đáy. */
+/* Tabs full-height â€” ná»™i dung tab chiáº¿m háº¿t vĂ¹ng cĂ²n láº¡i, pagination neo Ä‘Ă¡y. */
 .full-tabs {
   display: flex;
   flex-direction: column;
@@ -185,14 +185,15 @@ body,
   height: 100%;
 }
 
-/* Thanh tr?ng th�i to�n c?c du?i header */
+/* Thanh tr?ng thái toàn c?c du?i header */
 .system-status-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  height: 36px;
-  padding: 0 20px;
+  min-height: 36px;
+  flex-wrap: wrap;
+  padding: 4px 20px;
   background: var(--bg-container);
   border-bottom: 1px solid var(--border-color);
   flex-shrink: 0;
@@ -321,5 +322,64 @@ body,
 
 @media (max-width: 1000px) {
   .header-stat { display: none; }
+}
+
+/* ── UX polish: focus, motion, tables, dashboard grid ─────────────────── */
+::selection { background: var(--primary-color); color: #fff; }
+:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+button:focus-visible, a:focus-visible { border-radius: 6px; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
+
+/* Sidebar menu: readable selected state in both themes */
+.app-sider .ant-menu-item { border-radius: 8px; margin-inline: 0; width: 100%; font-weight: 500; }
+.app-sider .ant-menu-item-selected { font-weight: 600; }
+.app-sider .ant-menu-item .ant-menu-item-icon { font-size: 16px; }
+
+/* Tables: clearer row hover + tabular numbers for metrics */
+.ant-table-tbody > tr:hover > td { background: var(--primary-bg) !important; }
+.ant-table-tbody > tr.row-offline:hover > td { opacity: 1; }
+.numeric { font-variant-numeric: tabular-nums; }
+
+/* Dashboard stat cards: uniform grid, never a lone orphan card */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+}
+@media (max-width: 1100px) { .stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; } }
+.stat-hint { display: block; margin-top: 2px; font-size: 11px; color: var(--text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Battery bucket bars (theme-aware divs instead of SVG fill vars) */
+.battery-chart { display: flex; align-items: flex-end; gap: 10px; height: 118px; padding-top: 18px; border-bottom: 1px solid var(--border-color); }
+.battery-bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; min-width: 0; }
+.battery-bar { width: 100%; max-width: 44px; border-radius: 4px 4px 0 0; transition: height 0.25s ease; }
+.battery-bar-count { font-size: 11px; font-weight: 700; color: var(--text-main); line-height: 1; margin-bottom: 4px; }
+.battery-bar-label { font-size: 10px; color: var(--text-tertiary); margin-top: 5px; white-space: nowrap; }
+
+/* Compact empty states should not leave huge blank cards */
+.compact-empty { padding: 6px 0 2px; }
+.compact-empty .ant-empty-image { margin-bottom: 4px; }
+.compact-empty .ant-empty-description { font-size: 12px; color: var(--text-tertiary); }
+
+/* Search keyboard hint */
+.kbd-hint {
+  font-family: var(--font-mono, monospace); font-size: 10px; line-height: 1;
+  padding: 2px 5px; border: 1px solid var(--border-color); border-bottom-width: 2px;
+  border-radius: 4px; color: var(--text-tertiary); background: var(--neutral-bg);
+}
+
+/* Status strip: live dot + error pulse */
+.live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success-color); animation: strip-pulse 2s ease-in-out infinite; flex-shrink: 0; }
+@keyframes strip-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.strip-pill.error { animation: strip-pulse 1.2s ease-in-out infinite; }
+
+@media (max-width: 768px) {
+  .system-status-strip { padding: 0 10px; }
+  .strip-muted { display: none; }
 }
 

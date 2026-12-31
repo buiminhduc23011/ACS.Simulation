@@ -10,7 +10,7 @@ namespace ACS.Simulator.API.Core.Models;
 public class Vda5050Connection
 {
     [JsonPropertyName("headerId")]
-    public int HeaderId { get; set; }
+    public long HeaderId { get; set; }
 
     [JsonPropertyName("timestamp")]
     public string Timestamp { get; set; } = DateTime.UtcNow.ToString("o");

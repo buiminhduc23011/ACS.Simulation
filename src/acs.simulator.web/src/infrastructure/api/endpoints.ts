@@ -55,6 +55,11 @@ export const ENDPOINTS = {
     disconnect: (id: string) => `${BASE}/agvs/${id}/control/disconnect`,
     orderEchoDelay: (id: string) => `${BASE}/agvs/${id}/control/order-echo-delay`,
   },
+  // VDA5050 conformance findings cấp fleet
+  conformance: {
+    findings: `${BASE}/conformance/findings`,
+    incident: (incidentId: string) => `${BASE}/conformance/incidents/${encodeURIComponent(incidentId)}`,
+  },
   // Map data (loaded graphs)
   maps: {
     list: `${BASE}/maps`,

@@ -19,6 +19,7 @@ public class SimulatorService
     private readonly TimeProvider _timeProvider;
     private readonly SimulatorConfig _config;
     private readonly FleetPersistenceService _persistence;
+    private readonly ConformanceFindingStore _conformanceStore;
     private readonly ConcurrentDictionary<string, IVirtualAgv> _fleet = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, AgvMeta> _meta = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _mapGraphLock = new();
@@ -35,13 +36,15 @@ public class SimulatorService
         : this(logger, config, persistence, Microsoft.Extensions.Logging.Abstractions.NullLogger<VirtualAgv>.Instance) { }
 
     public SimulatorService(ILogger<SimulatorService> logger, SimulatorConfig config, FleetPersistenceService persistence,
-        ILogger<VirtualAgv> vehicleLogger, TimeProvider? timeProvider = null)
+        ILogger<VirtualAgv> vehicleLogger, TimeProvider? timeProvider = null, ConformanceFindingStore? conformanceStore = null)
     {
         _logger = logger;
         _vehicleLogger = vehicleLogger;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _config = config;
         _persistence = persistence;
+        _conformanceStore = conformanceStore
+            ?? new ConformanceFindingStore(Microsoft.Extensions.Logging.Abstractions.NullLogger<ConformanceFindingStore>.Instance);
     }
 
     public IEnumerable<IVirtualAgv> GetAll() => _fleet.Values;
@@ -165,6 +168,7 @@ public class SimulatorService
             agvConfig, mqttConfig, movementConfig, new StatePublishConfig(), actionsConfig, _vehicleLogger, batteryConfig, _timeProvider);
         agv.SetMovementBlockResolver(FindBlockingAgv);
         ApplyKnownMapGraphs(agv);
+        agv.ConformanceFindingRecorded += (finding, incident) => _conformanceStore.Add(id, agv.SerialNumber, finding, incident);
 
         _fleet[id] = agv;
         _meta[id] = new AgvMeta
@@ -386,6 +390,19 @@ public class SimulatorService
         return true;
     }
 
+    /// <summary>Lịch sử finding VDA5050 của toàn bộ fleet (mới nhất trước, đọc từ store bền).</summary>
+    public List<FleetConformanceFindingDto> GetConformanceFindings(
+        string? agvId = null,
+        string? ruleId = null,
+        string? severity = null,
+        int limit = 1000)
+        => _conformanceStore.Query(agvId, ruleId, severity, null, limit);
+
+    public void ClearConformanceFindings() => _conformanceStore.Clear();
+
+    public FleetConformanceIncidentDto? GetConformanceIncident(string incidentId)
+        => _conformanceStore.QueryIncident(incidentId);
+
     public List<InboundMqttMessageDto>? GetInboundMessages(string id)
     {
         if (!_fleet.TryGetValue(id, out var agv)) return null;
@@ -396,7 +413,8 @@ public class SimulatorService
                 m.Topic,
                 m.Payload,
                 m.Accepted,
-                m.Note))
+                m.Note,
+                m.Findings))
             .ToList();
     }
 

@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Button, Col, Flex, Form, Input, InputNumber, Row, Switch, Typography, message } from 'antd';
-import { SettingOutlined, ApiOutlined, CloudServerOutlined, SafetyCertificateOutlined, ReloadOutlined } from '@ant-design/icons';
+import { ApiOutlined, CloudServerOutlined, SafetyCertificateOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useConfigStore } from '../../../store/configStore';
-import { PageHeader } from '../../../shared/ui/PageHeader';
+import { useLayoutStore } from '../../../store/layoutStore';
+import { useLanguage } from '../../../contexts/LanguageContext';
 import { SectionCard } from '../../../shared/ui/SectionCard';
 import { configApi } from '../api/configApi';
 import { StatusBadge } from '../../../shared/ui/StatusBadge';
@@ -12,6 +13,7 @@ const { Text } = Typography;
 
 export const SettingsPage: React.FC = () => {
   const { mqtt, acsApi, setConfig } = useConfigStore();
+  const { t } = useLanguage();
   const [mqttForm] = Form.useForm();
   const [acsForm] = Form.useForm();
   const [loading, setLoading] = useState<string | null>(null);
@@ -39,6 +41,24 @@ export const SettingsPage: React.FC = () => {
   }, [mqttForm, acsForm, setConfig]);
 
   useEffect(() => { void loadConfig(); }, [loadConfig]);
+
+  // Đồng nhất với các trang khác: title ở global header, không lặp heading trong content
+  const setHeaderLeft = useLayoutStore((s) => s.setHeaderLeft);
+  const setHeaderRight = useLayoutStore((s) => s.setHeaderRight);
+  useEffect(() => {
+    setHeaderLeft(
+      <div className="page-title-stack" style={{ lineHeight: 1.2 }}>
+        <div><Text strong style={{ fontSize: 14 }}>{t('settings.title')}</Text></div>
+        <Text type="secondary" style={{ fontSize: 11 }}>{t('settings.subtitle')}</Text>
+      </div>,
+    );
+    setHeaderRight(
+      <Button icon={<ReloadOutlined />} loading={loadingConfig} onClick={() => void loadConfig()}>
+        {t('common.reload')}
+      </Button>,
+    );
+    return () => { setHeaderLeft(null); setHeaderRight(null); };
+  }, [setHeaderLeft, setHeaderRight, loadingConfig, loadConfig, t]);
 
   const saveMqtt = async () => {
     const values = await mqttForm.validateFields();
@@ -84,90 +104,77 @@ export const SettingsPage: React.FC = () => {
 
   return (
     <div>
-      <PageHeader
-        icon={<SettingOutlined />}
-        title="Settings"
-        subtitle="Connection and simulator behavior"
-        actions={
-          <Button icon={<ReloadOutlined />} loading={loadingConfig} onClick={() => void loadConfig()}>
-            Reload
-          </Button>
-        }
-      />
       {loadError && (
         <Flex align="center" gap={8} wrap style={{ marginBottom: 16 }}>
-          <StatusBadge variant="error" text="Load failed" dot={false} />
+          <StatusBadge variant="error" text={t('settings.loadFailed')} dot={false} />
           <Text type="danger" style={{ fontSize: 12 }}>{loadError}</Text>
-          <Button size="small" onClick={() => void loadConfig()}>Retry</Button>
+          <Button size="small" onClick={() => void loadConfig()}>{t('settings.retry')}</Button>
         </Flex>
       )}
       {actionError && (
         <Flex align="center" gap={8} wrap style={{ marginBottom: 16 }}>
-          <StatusBadge variant="error" text="Save failed" dot={false} />
+          <StatusBadge variant="error" text={t('settings.saveFailed')} dot={false} />
           <Text type="danger" style={{ fontSize: 12 }}>{actionError}</Text>
-          <Button size="small" type="text" onClick={() => setActionError(null)}>Dismiss</Button>
+          <Button size="small" type="text" onClick={() => setActionError(null)}>{t('settings.dismiss')}</Button>
         </Flex>
       )}
       <Row gutter={[16, 16]}>
         <Col xs={24} md={12}>
-          <SectionCard title={<><CloudServerOutlined /> MQTT Broker</>} style={{ height: '100%' }}>
+          <SectionCard title={<><CloudServerOutlined /> {t('settings.mqttBroker')}</>} style={{ height: '100%' }}>
             <Form form={mqttForm} layout="vertical" initialValues={mqtt} onFinish={saveMqtt}>
               <Form.Item
                 name="host"
-                label="Host"
-                tooltip="Broker host used for new AGV MQTT connections"
-                rules={[{ required: true, message: 'Enter MQTT broker host' }]}
+                label={t('settings.host')}
+                tooltip={t('settings.hostTooltip')}
+                rules={[{ required: true, message: t('settings.hostRequired') }]}
               >
                 <Input placeholder="127.0.0.1" />
               </Form.Item>
               <Form.Item
                 name="port"
-                label="Port"
-                rules={[{ required: true, message: 'Enter MQTT port' }]}
+                label={t('settings.port')}
+                rules={[{ required: true, message: t('settings.portRequired') }]}
               >
                 <InputNumber style={{ width: '100%' }} min={1} max={65535} />
               </Form.Item>
               <Flex align="center" gap={8} wrap>
-                <Button type="primary" htmlType="submit" loading={loading === 'mqtt'}>Save MQTT</Button>
-                <Text type="secondary" style={{ fontSize: 12 }}>Saved to runtime-config.json</Text>
+                <Button type="primary" htmlType="submit" loading={loading === 'mqtt'}>{t('settings.saveMqtt')}</Button>
+                <Text type="secondary" style={{ fontSize: 12 }}>{t('settings.savedTo')}</Text>
               </Flex>
             </Form>
             <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 16 }}>
-              Applies to AGVs created after saving. Existing AGVs keep their current MQTT connection
-              until they are recreated or restarted.
+              {t('settings.mqttNote')}
             </Text>
           </SectionCard>
         </Col>
 
         <Col xs={24} md={12}>
-          <SectionCard title={<><ApiOutlined /> ACS API</>} style={{ height: '100%' }}>
+          <SectionCard title={<><ApiOutlined /> {t('settings.acsApi')}</>} style={{ height: '100%' }}>
             <Form form={acsForm} layout="vertical" initialValues={acsApi} onFinish={saveAcsApi}>
               <Form.Item
                 name="baseUrl"
-                label="Base URL"
-                tooltip="Used to load maps and as default URL for Workflow Pump"
-                rules={[{ required: true, message: 'Enter ACS API base URL' }]}
+                label={t('settings.baseUrl')}
+                tooltip={t('settings.baseUrlTooltip')}
+                rules={[{ required: true, message: t('settings.baseUrlRequired') }]}
               >
                 <Input placeholder="http://localhost:9050" />
               </Form.Item>
-              <Button type="primary" htmlType="submit" loading={loading === 'acs'}>Save ACS API</Button>
+              <Button type="primary" htmlType="submit" loading={loading === 'acs'}>{t('settings.saveAcsApi')}</Button>
             </Form>
             <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 12 }}>
-              Used to load maps from ACS and as the default base URL for Workflow Pump.
-              Takes effect for new map loads and pump requests after saving; no restart required.
+              {t('settings.acsNote')}
             </Text>
           </SectionCard>
         </Col>
 
         <Col xs={24} md={12}>
-          <SectionCard title={<><SafetyCertificateOutlined /> Simulator Behavior</>}>
+          <SectionCard title={<><SafetyCertificateOutlined /> {t('settings.behavior')}</>}>
             <Flex align="center" justify="space-between" gap={16}>
               <div>
-                <Text strong>Collision blocking</Text>
+                <Text strong>{t('settings.collisionBlocking')}</Text>
                 <div>
                   <Text type="secondary" style={{ fontSize: 12 }}>
-                    When off, AGVs may pass through each other and ACS is solely responsible for routing.
-                    Applies immediately to all running AGVs.
+                    {t('settings.collisionNote')}
                   </Text>
                 </div>
               </div>

@@ -27,6 +27,7 @@ public partial class VirtualAgv
             {
                 _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId}: {Reason}",
                     _config.SerialNumber, order.OrderUpdateId, order.OrderId, updateReason);
+                _conformanceTracker.OnAgvRejectedOrder(order, updateReason, _timeProvider.GetUtcNow().UtcDateTime);
                 await RequestNewBaseAsync();
                 return;
             }
@@ -37,6 +38,7 @@ public partial class VirtualAgv
 
         if (!OrderValidator.TryValidateNewOrder(order, out var reason))
         {
+            _conformanceTracker.OnAgvRejectedOrder(order, reason, _timeProvider.GetUtcNow().UtcDateTime);
             await RejectNewOrderAsync(reason, order.OrderId);
             return;
         }
@@ -192,6 +194,7 @@ public partial class VirtualAgv
         {
             _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because {Reason}",
                 _config.SerialNumber, order.OrderUpdateId, order.OrderId, rejectReason);
+            _conformanceTracker.OnAgvRejectedOrder(order, rejectReason, _timeProvider.GetUtcNow().UtcDateTime);
             await RequestNewBaseAsync();
             return;
         }
@@ -204,6 +207,7 @@ public partial class VirtualAgv
             {
                 _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because node {NodeId}/{Sequence} is missing",
                     _config.SerialNumber, order.OrderUpdateId, order.OrderId, nodeId, sequence);
+                _conformanceTracker.OnAgvRejectedOrder(order, $"missing node {nodeId}/{sequence}", _timeProvider.GetUtcNow().UtcDateTime);
                 await RequestNewBaseAsync();
                 return;
             }
