@@ -32,6 +32,12 @@ public partial class VirtualAgv
             return;
         }
 
+        // Order hợp lệ mới được chấp nhận thì xóa cảnh báo order của lần reject trước.
+        _currentState.Errors.RemoveAll(e =>
+            e.ErrorType.Equals("orderError", StringComparison.OrdinalIgnoreCase) ||
+            e.ErrorType.Equals("validationError", StringComparison.OrdinalIgnoreCase) ||
+            e.ErrorType.Equals("orderUpdateError", StringComparison.OrdinalIgnoreCase));
+
         if (_isCharging)
         {
             _isCharging = false;
@@ -70,7 +76,7 @@ public partial class VirtualAgv
             OrderId = order.OrderId,
             OrderUpdateId = order.OrderUpdateId,
             ZoneSetId = order.ZoneSetId,
-            Nodes = order.Nodes
+            Nodes = (order.Nodes ?? new List<Node>())
                 .Select(node => new Node
                 {
                     NodeId = node.NodeId,
@@ -85,13 +91,13 @@ public partial class VirtualAgv
                             Theta = node.NodePosition.Theta,
                             MapId = ResolveInboundMapId(node.NodePosition.MapId)
                         },
-                    Actions = node.Actions
+                    Actions = (node.Actions ?? new List<VdaAction>())
                         .Select(CloneAction)
                         .ToList()
                 })
                 .OrderBy(node => node.SequenceId)
                 .ToList(),
-            Edges = order.Edges
+            Edges = (order.Edges ?? new List<Edge>())
                 .Select(edge => new Edge
                 {
                     EdgeId = edge.EdgeId,
@@ -106,7 +112,7 @@ public partial class VirtualAgv
                     RotationAllowed = edge.RotationAllowed,
                     MaxRotationSpeed = edge.MaxRotationSpeed,
                     Length = edge.Length,
-                    Actions = edge.Actions
+                    Actions = (edge.Actions ?? new List<VdaAction>())
                         .Select(CloneAction)
                         .ToList(),
                     Trajectory = edge.Trajectory == null
@@ -114,8 +120,8 @@ public partial class VirtualAgv
                         : new Trajectory
                         {
                             Degree = edge.Trajectory.Degree,
-                            KnotVector = edge.Trajectory.KnotVector.ToList(),
-                            ControlPoints = edge.Trajectory.ControlPoints
+                            KnotVector = (edge.Trajectory.KnotVector ?? new List<double>()).ToList(),
+                            ControlPoints = (edge.Trajectory.ControlPoints ?? new List<ControlPoint>())
                                 .Select(point => new ControlPoint
                                 {
                                     X = point.X,
@@ -177,6 +183,7 @@ public partial class VirtualAgv
         _currentOrder = mergedOrder;
         _currentState.OrderId = order.OrderId;
         _currentState.OrderUpdateId = order.OrderUpdateId;
+        _currentState.NewBaseRequest = false;
 
         SetEdgeActionStates(previousOrder);
 
@@ -217,65 +224,12 @@ public partial class VirtualAgv
         Vda5050Order incomingOrder,
         out Vda5050Order mergedOrder)
     {
-        mergedOrder = null!;
-
-        if (incomingOrder.Nodes.Count == 0)
+        if (!OrderUpdateMerger.TryMerge(currentOrder, incomingOrder, out mergedOrder, out var reason))
         {
-            _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because it has no nodes",
-                _config.SerialNumber, incomingOrder.OrderUpdateId, incomingOrder.OrderId);
+            _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because {Reason}",
+                _config.SerialNumber, incomingOrder.OrderUpdateId, incomingOrder.OrderId, reason);
             return false;
         }
-
-        var incomingNodes = incomingOrder.Nodes
-            .OrderBy(node => node.SequenceId)
-            .ToList();
-        var firstIncomingNode = incomingNodes[0];
-        var matchingAnchor = currentOrder.Nodes.FirstOrDefault(node =>
-            node.SequenceId == firstIncomingNode.SequenceId &&
-            NodeIdsEqual(node.NodeId, firstIncomingNode.NodeId));
-
-        if (matchingAnchor == null)
-        {
-            _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because it starts at unknown node {NodeId}/{Sequence}",
-                _config.SerialNumber, incomingOrder.OrderUpdateId, incomingOrder.OrderId, firstIncomingNode.NodeId, firstIncomingNode.SequenceId);
-            return false;
-        }
-
-        var retainedNodes = currentOrder.Nodes
-            .Where(node => node.SequenceId < firstIncomingNode.SequenceId);
-        var mergedNodes = retainedNodes
-            .Concat(incomingNodes)
-            .OrderBy(node => node.SequenceId)
-            .ToList();
-
-        if (mergedNodes.Select(node => node.SequenceId).Distinct().Count() != mergedNodes.Count)
-        {
-            _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because node sequences repeat",
-                _config.SerialNumber, incomingOrder.OrderUpdateId, incomingOrder.OrderId);
-            return false;
-        }
-
-        var mergedEdges = currentOrder.Edges
-            .Where(edge => edge.SequenceId < firstIncomingNode.SequenceId)
-            .Concat(incomingOrder.Edges)
-            .GroupBy(edge => edge.SequenceId)
-            .Select(group => group.Last())
-            .OrderBy(edge => edge.SequenceId)
-            .ToList();
-
-        mergedOrder = new Vda5050Order
-        {
-            HeaderId = incomingOrder.HeaderId,
-            Timestamp = incomingOrder.Timestamp,
-            Version = incomingOrder.Version,
-            Manufacturer = incomingOrder.Manufacturer,
-            SerialNumber = incomingOrder.SerialNumber,
-            OrderId = incomingOrder.OrderId,
-            OrderUpdateId = incomingOrder.OrderUpdateId,
-            ZoneSetId = incomingOrder.ZoneSetId,
-            Nodes = mergedNodes,
-            Edges = mergedEdges
-        };
         return true;
     }
 
@@ -298,7 +252,6 @@ public partial class VirtualAgv
     private void StopMovement()
     {
         PauseMovement();
-        _isRotating = false;
         _isReversing = false;
         _arrivalTheta = null;
         _targetTheta = _currentTheta;
@@ -366,7 +319,7 @@ public partial class VirtualAgv
         if (_currentNodeIndex >= _currentOrder.Nodes.Count)
         {
             _logger.LogInformation("{Serial} completed order {OrderId}", _config.SerialNumber, _currentOrder.OrderId);
-
+            _currentState.NewBaseRequest = false;
             StopMovement();
             await PublishStateAsync(true);
             return;
@@ -376,7 +329,8 @@ public partial class VirtualAgv
 
         if (!node.Released)
         {
-            // Xe đợi ACS mở thêm đường mà không yêu cầu base mới.
+            // VDA 2.1: newBaseRequest báo ACS mở thêm phần base kế tiếp.
+            _currentState.NewBaseRequest = true;
             PauseMovement();
             await PublishStateAsync(true);
 
@@ -405,7 +359,7 @@ public partial class VirtualAgv
 
             PrepareMovement(node, orderEdge);
 
-            if (_pauseLatched || _currentState.Paused || _currentState.Errors.Count > 0)
+            if (_pauseLatched || _currentState.Paused || HasBlockingErrors(_currentState.Errors))
             {
                 if (_pauseLatched || _currentState.Paused)
                 {

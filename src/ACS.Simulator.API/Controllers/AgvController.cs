@@ -56,15 +56,14 @@ public class AgvController : ControllerBase
     {
         var agv = _sim.Get(id);
         if (agv == null) return NotFound();
-        var state = agv.CurrentState;
-        var pos = state.AgvPosition;
+        var snapshot = agv.GetSnapshot();
         var dto = new AgvStateDto(
-            agv.SerialNumber, state.Driving, state.Paused,
-            pos.X, pos.Y, pos.Theta, pos.MapId ?? "",
-            state.BatteryState.BatteryCharge, state.BatteryState.Charging,
-            state.OperatingMode,
-            agv.GetErrors().Select(e => new ErrorDto(e.ErrorType, e.ErrorLevel, e.ErrorDescription)).ToList(),
-            state.SafetyState.EStop != "NONE"
+            snapshot.SerialNumber, snapshot.Driving, snapshot.Paused,
+            snapshot.X, snapshot.Y, snapshot.Theta, snapshot.MapId ?? "",
+            snapshot.BatteryLevel, snapshot.Charging,
+            snapshot.OperatingMode,
+            snapshot.Errors.Select(e => new ErrorDto(e.ErrorType, e.ErrorLevel, e.ErrorDescription)).ToList(),
+            snapshot.EStop != "NONE"
         );
         return Ok(dto);
     }

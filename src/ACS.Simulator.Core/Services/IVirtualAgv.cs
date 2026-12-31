@@ -17,6 +17,8 @@ public interface IVirtualAgv : IDisposable
     bool IsRunning { get; }
     bool IsHoldingActions { get; }
     Vda5050State CurrentState { get; }
+    /// <summary>Snapshot bất biến để đọc an toàn ngoài actor loop.</summary>
+    VehicleSnapshot GetSnapshot();
 
     /// <summary>Notification currently shown on the AGV screen; null when none or expired.</summary>
     ScreenNotification? ActiveNotification { get; }

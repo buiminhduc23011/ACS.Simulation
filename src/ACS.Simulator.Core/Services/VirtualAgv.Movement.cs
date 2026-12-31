@@ -9,12 +9,11 @@ public partial class VirtualAgv
 {
     private async Task UpdateMovementAsync()
     {
-        if (_pauseLatched || _currentState.Paused || _currentState.Errors.Count > 0)
+        if (_pauseLatched || _currentState.Paused || HasBlockingErrors(_currentState.Errors))
         {
             if (_isMoving || _currentState.Driving)
             {
                 if (_pauseLatched) _currentState.Paused = true;
-                _isRotating = false;
                 PauseMovement();
             }
             else
@@ -92,7 +91,7 @@ public partial class VirtualAgv
                 || !nextNode.Released
                 || _pauseLatched
                 || _currentState.Paused == true
-                || _currentState.Errors.Count > 0;
+                || HasBlockingErrors(_currentState.Errors);
 
             _currentState.AgvPosition.Theta = ToServerTheta(_currentTheta);
             _currentVisualization.AgvPosition.Theta = ToServerTheta(_currentTheta);
@@ -100,7 +99,6 @@ public partial class VirtualAgv
             _currentState.Driving = !willStop;
             _isMoving = false;
             FinishEdgeActions();
-            _isRotating = false;
             _isReversing = false;
             _currentSpeed = 0.0;
             _arrivalTheta = null;
@@ -140,7 +138,6 @@ public partial class VirtualAgv
 
         if (needInPlaceRotation)
         {
-            _isRotating = true;
             _currentSpeed = 0.0;
 
             _currentState.Velocity!.Vx = 0;
@@ -152,8 +149,7 @@ public partial class VirtualAgv
 
             _currentState.Driving = true;
 
-            double rotationSpeed = 0.05; // rad/100ms ≈ 0.5 rad/s ≈ 28.6 °/s
-            double rotationStep = Math.Sign(angleDiff) * Math.Min(Math.Abs(angleDiff), rotationSpeed);
+            double rotationStep = Math.Sign(angleDiff) * Math.Min(Math.Abs(angleDiff), RotationStepForTick());
 
             _currentTheta += rotationStep;
             _currentTheta = NormalizeAngle(_currentTheta);
@@ -168,13 +164,11 @@ public partial class VirtualAgv
         }
 
         // Tăng tốc đến giới hạn của xe và phanh theo khoảng cách còn lại.
-        _isRotating = false;
 
         // Vừa chạy vừa nắn lái về heading mục tiêu khi lệch nhỏ.
         if (!isFollowingCurve && Math.Abs(angleDiff) > rotationTolerance)
         {
-            double steerRate = 0.05; // rad/tick, cùng tốc độ xoay tại chỗ
-            double steerStep = Math.Sign(angleDiff) * Math.Min(Math.Abs(angleDiff), steerRate);
+            double steerStep = Math.Sign(angleDiff) * Math.Min(Math.Abs(angleDiff), RotationStepForTick());
             _currentTheta = NormalizeAngle(_currentTheta + steerStep);
             _currentState.Velocity!.Omega = steerStep * 1000.0 / _movementConfig.MovementUpdateInterval;
             _currentVisualization.Velocity!.Omega = _currentState.Velocity.Omega;
@@ -312,11 +306,9 @@ public partial class VirtualAgv
         if (IsMovementBlocked(_currentX, _currentY, true)) return true;
 
         _targetTheta = NormalizeAngle(_arrivalTheta.Value);
-        _isRotating = true;
         _currentState.Driving = true;
 
-        double rotationSpeed = 0.05; // rad/100ms ≈ 0.5 rad/s ≈ 28.6 °/s
-        double rotationStep = Math.Sign(angleDiff) * Math.Min(Math.Abs(angleDiff), rotationSpeed);
+        double rotationStep = Math.Sign(angleDiff) * Math.Min(Math.Abs(angleDiff), RotationStepForTick());
 
         _currentTheta = NormalizeAngle(_currentTheta + rotationStep);
 
@@ -331,84 +323,14 @@ public partial class VirtualAgv
 
     private void ConfigureMovementPlan(Node node, Edge? orderEdge)
     {
-        var dx = node.NodePosition!.X - _currentX;
-        var dy = node.NodePosition.Y - _currentY;
-        var travelTheta = NormalizeAngle(Math.Atan2(dy, dx));
-        var nodeTheta = node.NodePosition?.Theta.HasValue == true
-            ? NormalizeAngle(node.NodePosition!.Theta!.Value)
-            : (double?)null;
-        var edgeTheta = orderEdge?.Orientation.HasValue == true
-            ? NormalizeAngle(orderEdge.Orientation!.Value)
-            : (double?)null;
-        var edgeOrientationType = orderEdge?.OrientationType?.Trim();
-
-        _arrivalTheta = nodeTheta;
-        if (_arrivalTheta == null &&
-            edgeTheta.HasValue &&
-            string.Equals(edgeOrientationType, "GLOBAL", StringComparison.OrdinalIgnoreCase))
-        {
-            _arrivalTheta = edgeTheta.Value;
-        }
-
-        if (edgeTheta.HasValue &&
-            string.Equals(edgeOrientationType, "GLOBAL", StringComparison.OrdinalIgnoreCase) &&
-            TryResolveHeadingPlan(edgeTheta.Value, travelTheta, out var reverseFromEdge))
-        {
-            _targetTheta = edgeTheta.Value;
-            _isReversing = reverseFromEdge;
-            return;
-        }
-
-        if (nodeTheta.HasValue && TryResolveHeadingPlan(nodeTheta.Value, travelTheta, out var reverseFromNode))
-        {
-            _targetTheta = nodeTheta.Value;
-            _isReversing = reverseFromNode;
-            return;
-        }
-
-        if (edgeTheta.HasValue && TryResolveHeadingPlan(edgeTheta.Value, travelTheta, out var reverseFromOrientation))
-        {
-            _targetTheta = edgeTheta.Value;
-            _isReversing = reverseFromOrientation;
-            return;
-        }
-
-        var forwardHeading = travelTheta;
-        var reverseHeading = NormalizeAngle(travelTheta + Math.PI);
-        var forwardRotation = Math.Abs(NormalizeAngle(forwardHeading - _currentTheta));
-        var reverseRotation = Math.Abs(NormalizeAngle(reverseHeading - _currentTheta));
-
-        if (reverseRotation + 0.05 < forwardRotation)
-        {
-            _targetTheta = reverseHeading;
-            _isReversing = true;
-            return;
-        }
-
-        _targetTheta = forwardHeading;
-        _isReversing = false;
+        var plan = MotionPlanResolver.Resolve(node, orderEdge, _currentX, _currentY, _currentTheta);
+        _arrivalTheta = plan.ArrivalTheta;
+        _targetTheta = plan.TargetTheta;
+        _isReversing = plan.IsReversing;
     }
 
-    private bool TryResolveHeadingPlan(double desiredHeading, double travelTheta, out bool reverse)
-    {
-        var normalizedDesiredHeading = NormalizeAngle(desiredHeading);
-        var reverseHeading = NormalizeAngle(travelTheta + Math.PI);
-
-        if (Math.Abs(NormalizeAngle(normalizedDesiredHeading - travelTheta)) <= MovementHeadingAlignmentTolerance)
-        {
-            reverse = false;
-            return true;
-        }
-
-        if (Math.Abs(NormalizeAngle(normalizedDesiredHeading - reverseHeading)) <= MovementHeadingAlignmentTolerance)
-        {
-            reverse = true;
-            return true;
-        }
-
-        reverse = false;
-        return false;
-    }
+    private double RotationStepForTick()
+        => 0.5 * Math.Max(0.001, _movementConfig.MovementUpdateInterval / 1000.0);
 
     private bool IsMovementBlocked(double nextX, double nextY, bool isRotating)
     {
@@ -448,7 +370,7 @@ public partial class VirtualAgv
     private bool TrySetupFlyThrough(Node currentNode, double rotationTolerance)
     {
         if (_currentOrder == null) return false;
-        if (_pauseLatched || _currentState.Paused || _currentState.Errors.Count > 0) return false;
+        if (_pauseLatched || _currentState.Paused || HasBlockingErrors(_currentState.Errors)) return false;
         if (currentNode.Actions is { Count: > 0 }) return false;
 
         int nextIndex = _currentNodeIndex + 1;

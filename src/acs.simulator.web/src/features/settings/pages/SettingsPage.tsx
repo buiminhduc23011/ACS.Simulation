@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { Form, Input, InputNumber, Button, Row, Col, Typography, message } from 'antd';
-import { SettingOutlined, ApiOutlined, CloudServerOutlined } from '@ant-design/icons';
-import apiClient from '../../../infrastructure/api/apiClient';
-import { ENDPOINTS } from '../../../infrastructure/api/endpoints';
+import { Alert, Button, Col, Form, Input, InputNumber, Row, Switch, Typography, message } from 'antd';
+import { SettingOutlined, ApiOutlined, CloudServerOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
 import { useConfigStore } from '../../../store/configStore';
 import { PageHeader } from '../../../shared/ui/PageHeader';
 import { SectionCard } from '../../../shared/ui/SectionCard';
+import { configApi } from '../api/configApi';
+import { getApiErrorMessage } from '../../../infrastructure/api/errors';
 
 const { Text } = Typography;
 
@@ -13,36 +13,52 @@ export const SettingsPage: React.FC = () => {
   const { mqtt, acsApi, setConfig } = useConfigStore();
   const [mqttForm] = Form.useForm();
   const [acsForm] = Form.useForm();
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState<string | null>(null);
+  const [collisionBlocking, setCollisionBlocking] = useState(false);
 
   useEffect(() => {
-    apiClient.get(ENDPOINTS.config.get)
-      .then((r) => {
-        const data = r.data as { mqtt: typeof mqtt; acsApi: typeof acsApi };
-        setConfig(data);
+    configApi.get()
+      .then((data) => {
+        setConfig({ mqtt: data.mqtt, acsApi: data.acsApi });
+        setCollisionBlocking(Boolean(data.collisionBlockingEnabled));
         mqttForm.setFieldsValue(data.mqtt);
         acsForm.setFieldsValue(data.acsApi);
       })
-      .catch(console.error);
+      .catch((err) => message.error(getApiErrorMessage(err, 'Cannot load simulator config')));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const saveMqtt = async () => {
     const values = await mqttForm.validateFields();
-    setLoading(true);
+    setLoading('mqtt');
     try {
-      await apiClient.put(ENDPOINTS.config.updateMqtt, values);
-      message.success('MQTT config saved');
-    } finally { setLoading(false); }
+      await configApi.setMqtt(values.host, values.port);
+      message.success('MQTT config saved (applies to new AGVs)');
+    } catch (err) {
+      message.error(getApiErrorMessage(err, 'Cannot save MQTT config'));
+    } finally { setLoading(null); }
   };
 
   const saveAcsApi = async () => {
     const values = await acsForm.validateFields();
-    setLoading(true);
+    setLoading('acs');
     try {
-      await apiClient.put(ENDPOINTS.config.updateAcsApi, values);
+      await configApi.setAcsApi(values.baseUrl);
       message.success('ACS API config saved');
-    } finally { setLoading(false); }
+    } catch (err) {
+      message.error(getApiErrorMessage(err, 'Cannot save ACS API config'));
+    } finally { setLoading(null); }
+  };
+
+  const saveCollision = async (enabled: boolean) => {
+    setLoading('collision');
+    try {
+      await configApi.setCollisionBlocking(enabled);
+      setCollisionBlocking(enabled);
+      message.success(enabled ? 'Collision blocking enabled' : 'Collision blocking disabled');
+    } catch (err) {
+      message.error(getApiErrorMessage(err, 'Cannot update collision blocking'));
+    } finally { setLoading(null); }
   };
 
   return (
@@ -50,38 +66,61 @@ export const SettingsPage: React.FC = () => {
       <PageHeader
         icon={<SettingOutlined />}
         title="Settings"
-        subtitle="Simulator connection configuration"
+        subtitle="Connection and simulator behavior"
       />
       <Row gutter={[16, 16]}>
         <Col xs={24} md={12}>
-          <SectionCard title={<><CloudServerOutlined /> MQTT Broker</>}>
-            <Form form={mqttForm} layout="vertical" initialValues={mqtt}>
-              <Form.Item name="host" label="Host" rules={[{ required: true }]}>
+          <SectionCard title={<><CloudServerOutlined /> MQTT Broker</>} style={{ height: '100%' }}>
+            <Form form={mqttForm} layout="vertical" initialValues={mqtt} onFinish={saveMqtt}>
+              <Form.Item name="host" label="Host" rules={[{ required: true, message: 'Enter MQTT broker host' }]}>
                 <Input placeholder="127.0.0.1" />
               </Form.Item>
               <Form.Item name="port" label="Port" rules={[{ required: true }]}>
                 <InputNumber style={{ width: '100%' }} min={1} max={65535} />
               </Form.Item>
-              <Button type="primary" onClick={saveMqtt} loading={loading}>Save MQTT</Button>
+              <Button type="primary" htmlType="submit" loading={loading === 'mqtt'}>Save MQTT</Button>
+            </Form>
+            <Alert
+              style={{ marginTop: 16 }}
+              type="info"
+              showIcon
+              message="Applies to AGVs created after saving"
+              description="Existing AGVs keep their current MQTT connection until restarted."
+            />
+          </SectionCard>
+        </Col>
+
+        <Col xs={24} md={12}>
+          <SectionCard title={<><ApiOutlined /> ACS API</>} style={{ height: '100%' }}>
+            <Form form={acsForm} layout="vertical" initialValues={acsApi} onFinish={saveAcsApi}>
+              <Form.Item name="baseUrl" label="Base URL" rules={[{ required: true, message: 'Enter ACS API base URL' }]}>
+                <Input placeholder="http://localhost:9050" />
+              </Form.Item>
+              <Button type="primary" htmlType="submit" loading={loading === 'acs'}>Save ACS API</Button>
             </Form>
             <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 12 }}>
-              Broker that simulated AGVs publish VDA5050 state/connection topics to.
+              Used to load maps from ACS and as the default base URL for Workflow Pump.
             </Text>
           </SectionCard>
         </Col>
 
         <Col xs={24} md={12}>
-          <SectionCard title={<><ApiOutlined /> ACS API</>}>
-            <Form form={acsForm} layout="vertical" initialValues={acsApi}>
-              <Form.Item name="baseUrl" label="Base URL" rules={[{ required: true }]}>
-                <Input placeholder="http://localhost:9050" />
-              </Form.Item>
-              <Button type="primary" onClick={saveAcsApi} loading={loading}>Save ACS API</Button>
-            </Form>
-            <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 12 }}>
-              The ACS API is used to fetch available maps from the main system.
-              Make sure the ACS backend is running on the configured URL.
-            </Text>
+          <SectionCard title={<><SafetyCertificateOutlined /> Simulator Behavior</>}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
+              <div>
+                <Text strong>Collision blocking</Text>
+                <div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    When off, AGVs may pass through each other and ACS is solely responsible for routing.
+                  </Text>
+                </div>
+              </div>
+              <Switch
+                checked={collisionBlocking}
+                loading={loading === 'collision'}
+                onChange={(checked) => void saveCollision(checked)}
+              />
+            </div>
           </SectionCard>
         </Col>
       </Row>

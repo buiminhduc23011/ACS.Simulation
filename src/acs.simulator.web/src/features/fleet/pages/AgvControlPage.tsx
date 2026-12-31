@@ -18,6 +18,7 @@ import { useLayoutStore } from '../../../store/layoutStore';
 import { useFleetApi } from '../hooks/useFleetApi';
 import type { IInboundMqttMessage, ISimMapNode } from '../../../types/agv';
 import { VirtualJoystick } from '../components/VirtualJoystick';
+import { AgvMqttTracePanel } from '../components/AgvMqttTracePanel';
 import apiClient from '../../../infrastructure/api/apiClient';
 import { ENDPOINTS } from '../../../infrastructure/api/endpoints';
 import { SectionCard } from '../../../shared/ui/SectionCard';
@@ -37,48 +38,12 @@ const ERROR_TEMPLATES = [
 ];
 
 const TURN_STEP_PER_TICK = Math.PI / 18;
-const INBOUND_POLL_MS = 1500;
-
-const DEBUG_SAFETY_ACTION_LABELS: Record<string, string> = {
-  'acs.disablesafetyfront': 'Front LiDAR action (debug only)',
-  'acs.disablesafetyrear': 'Rear LiDAR action (debug only)',
-};
 
 function normalizeAngle(angle: number): number {
   let normalized = angle;
   while (normalized > Math.PI) normalized -= Math.PI * 2;
   while (normalized < -Math.PI) normalized += Math.PI * 2;
   return normalized;
-}
-
-function formatJsonPayload(payload: string): string {
-  try {
-    return JSON.stringify(JSON.parse(payload), null, 2);
-  } catch {
-    return payload;
-  }
-}
-
-function formatTime(ts: string): string {
-  try {
-    return new Date(ts).toLocaleTimeString();
-  } catch {
-    return ts;
-  }
-}
-
-function extractDebugSafetyActions(payload: string): { nodeId: string; label: string }[] {
-  try {
-    const order = JSON.parse(payload) as { nodes?: Array<{ nodeId?: string; actions?: Array<{ actionType?: string }> }> };
-    return order.nodes?.flatMap((node) =>
-      node.actions?.flatMap((action) => {
-        const label = action.actionType ? DEBUG_SAFETY_ACTION_LABELS[action.actionType.toLowerCase()] : undefined;
-        return label ? [{ nodeId: node.nodeId ?? '(unknown node)', label }] : [];
-      }) ?? [],
-    ) ?? [];
-  } catch {
-    return [];
-  }
 }
 
 // Stat nhỏ gọn nhúng trong global header
@@ -107,9 +72,6 @@ export const AgvControlPage: React.FC = () => {
   const [actionsForm] = Form.useForm();
   const [batteryConfigForm] = Form.useForm();
   const [batteryDrainConfigForm] = Form.useForm();
-  const [inboundMessages, setInboundMessages] = useState<IInboundMqttMessage[]>([]);
-  const [outboundState, setOutboundState] = useState<Record<string, unknown> | null>(null);
-  const [modalMessage, setModalMessage] = useState<IInboundMqttMessage | null>(null);
   const [mapNodes, setMapNodes] = useState<{ mapId: string; mapName: string; nodes: ISimMapNode[] }[]>([]);
   const [mapNodesFailed, setMapNodesFailed] = useState(false);
   const [echoDelaySec, setEchoDelaySec] = useState<number>(5);
@@ -185,28 +147,6 @@ export const AgvControlPage: React.FC = () => {
 
   // Fleet cập nhật qua SignalR (AppLayout) — không poll 2s ở đây nữa để đỡ lag
   // khi fleet đông. Inbound/state payload vẫn poll riêng bên dưới.
-
-  // Poll MQTT monitor: inbound payloads ACS gửi + outbound state AGV publish
-  useEffect(() => {
-    if (!id) return;
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const [msgs, state] = await Promise.all([fetchInboundMessages(id), fetchOutboundState(id)]);
-        if (cancelled) return;
-        setInboundMessages(msgs ?? []);
-        setOutboundState(state);
-      } catch {
-        /* interceptor handles toast */
-      }
-    };
-    void load();
-    const interval = setInterval(load, INBOUND_POLL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-  }, [id, fetchInboundMessages, fetchOutboundState]);
 
   // Load toàn bộ node của các map graph sim đang nắm; chọn map trước rồi chọn node trong map đó.
   useEffect(() => {
@@ -338,9 +278,6 @@ export const AgvControlPage: React.FC = () => {
     driveDirection === 'TURNING' ? 'blue' :
     'default';
   const orderId = agv.orderId || '(none)';
-  const modalSafetyActions = modalMessage?.topicType === 'order'
-    ? extractDebugSafetyActions(modalMessage.payload)
-    : [];
 
   return (
     <div>
@@ -819,179 +756,13 @@ export const AgvControlPage: React.FC = () => {
             </SectionCard>
           )}
 
-          <SectionCard
-            title={
-              <Space>
-                <ApiOutlined />
-                MQTT Monitor
-              </Space>
-            }
-            style={{ marginBottom: 16 }}
-            extra={
-              <Button
-                size="small"
-                type="text"
-                icon={<ReloadOutlined />}
-                onClick={() => {
-                  if (!id) return;
-                  void fetchInboundMessages(id).then((msgs) => setInboundMessages(msgs ?? []));
-                  void fetchOutboundState(id).then(setOutboundState);
-                }}
-              />
-            }
-          >
-            <Tabs
-              size="small"
-              items={[
-                {
-                  key: 'inbound',
-                  label: (
-                    <span>
-                      Inbound <Badge count={inboundMessages.length} size="small" color="var(--primary-color)" />
-                    </span>
-                  ),
-                  children: (
-                    <>
-            <Paragraph type="secondary" style={{ marginBottom: 12, fontSize: 12 }}>
-              Raw order / instantActions payloads ACS publishes to this AGV. Polls every {INBOUND_POLL_MS / 1000}s — click a message to view its JSON payload.
-            </Paragraph>
-            {inboundMessages.length === 0 ? (
-              <Empty description="No order or instantActions received yet" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-            ) : (
-              <div style={{ maxHeight: 360, overflowY: 'auto' }}>
-                {inboundMessages.map((msg, index) => (
-                  <div
-                    key={`${msg.timestamp}-${index}`}
-                    onClick={() => setModalMessage(msg)}
-                    style={{
-                      padding: '8px 10px',
-                      marginBottom: 6,
-                      borderRadius: 6,
-                      cursor: 'pointer',
-                      border: '1px solid var(--border-color)',
-                    }}
-                  >
-                    <Space wrap size={4}>
-                      <StatusBadge
-                        variant={msg.topicType === 'order' ? 'info' : msg.topicType === 'notifications' ? 'warning' : 'neutral'}
-                        text={msg.topicType}
-                        dot={false}
-                      />
-                      <StatusBadge
-                        variant={msg.accepted ? 'success' : 'error'}
-                        text={msg.accepted ? 'ACCEPTED' : 'IGNORED'}
-                        dot={false}
-                      />
-                      <Text type="secondary" style={{ fontSize: 11 }}>{formatTime(msg.timestamp)}</Text>
-                    </Space>
-                    {msg.note && (
-                      <div style={{ marginTop: 4 }}>
-                        <Text style={{ fontSize: 12 }}>{msg.note}</Text>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-                    </>
-                  ),
-                },
-                {
-                  key: 'outbound',
-                  label: 'Outbound State',
-                  children: (
-                    <Flex vertical gap={8}>
-                      <Paragraph type="secondary" style={{ marginBottom: 4, fontSize: 12 }}>
-                        State payload this AGV publishes to{' '}
-                        <Text code style={{ fontSize: 11 }}>
-                          uagv/v2/{agv.manufacturer}/{agv.serialNumber}/state
-                        </Text>{' '}
-                        — polls every {INBOUND_POLL_MS / 1000}s.
-                      </Paragraph>
-                      {outboundState ? (
-                        <pre style={{
-                          margin: 0,
-                          maxHeight: 360,
-                          overflow: 'auto',
-                          background: '#1e1e1e',
-                          color: '#d4d4d4',
-                          padding: 12,
-                          borderRadius: 6,
-                          fontSize: 12,
-                          lineHeight: 1.45,
-                        }}>
-                          {JSON.stringify(outboundState, null, 2)}
-                        </pre>
-                      ) : (
-                        <Empty description="No state published yet" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-                      )}
-                    </Flex>
-                  ),
-                },
-              ]}
-            />
-            <Modal
-              open={modalMessage !== null}
-              onCancel={() => setModalMessage(null)}
-              footer={null}
-              width={720}
-              title={
-                modalMessage && (
-                  <Space size={6}>
-                    <StatusBadge
-                      variant={modalMessage.topicType === 'order' ? 'info' : modalMessage.topicType === 'notifications' ? 'warning' : 'neutral'}
-                      text={modalMessage.topicType}
-                      dot={false}
-                    />
-                    <StatusBadge
-                      variant={modalMessage.accepted ? 'success' : 'error'}
-                      text={modalMessage.accepted ? 'ACCEPTED' : 'IGNORED'}
-                      dot={false}
-                    />
-                    <Text type="secondary" style={{ fontSize: 12 }}>{formatTime(modalMessage.timestamp)}</Text>
-                  </Space>
-                )
-              }
-            >
-              {modalMessage && (
-                <>
-                  <Descriptions size="small" column={1} style={{ marginBottom: 10 }}>
-                    <Descriptions.Item label="Topic">
-                      <Text code style={{ fontSize: 11 }}>{modalMessage.topic}</Text>
-                    </Descriptions.Item>
-                    {modalMessage.note && (
-                      <Descriptions.Item label="Note">{modalMessage.note}</Descriptions.Item>
-                    )}
-                    {modalSafetyActions.length > 0 && (
-                      <Descriptions.Item label="Safety actions">
-                        <Space wrap>
-                          {modalSafetyActions.map((action, index) => (
-                            <Tag color="gold" key={`${action.nodeId}-${action.label}-${index}`}>
-                              {action.label} @ {action.nodeId}
-                            </Tag>
-                          ))}
-                        </Space>
-                      </Descriptions.Item>
-                    )}
-                    <Descriptions.Item label="Time">{modalMessage.timestamp}</Descriptions.Item>
-                  </Descriptions>
-                  <pre style={{
-                    margin: 0,
-                    maxHeight: '55vh',
-                    overflow: 'auto',
-                    background: '#1e1e1e',
-                    color: '#d4d4d4',
-                    padding: 12,
-                    borderRadius: 6,
-                    fontSize: 12,
-                    lineHeight: 1.45,
-                  }}>
-                    {formatJsonPayload(modalMessage.payload)}
-                  </pre>
-                </>
-              )}
-            </Modal>
-          </SectionCard>
+          <AgvMqttTracePanel
+            id={id}
+            manufacturer={agv.manufacturer}
+            serialNumber={agv.serialNumber}
+            fetchInboundMessages={fetchInboundMessages}
+            fetchOutboundState={fetchOutboundState}
+          />
         </Col>
       </Row>
     </div>

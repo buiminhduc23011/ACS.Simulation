@@ -184,3 +184,59 @@ body,
 .full-tabs .ant-tabs-tabpane {
   height: 100%;
 }
+
+/* Thanh tr?ng thái toàn c?c du?i header */
+.system-status-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 36px;
+  padding: 0 20px;
+  background: var(--bg-container);
+  border-bottom: 1px solid var(--border-color);
+  flex-shrink: 0;
+}
+.status-strip-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+}
+.status-strip-item:hover { background: var(--neutral-bg); color: var(--text-main); }
+.strip-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.strip-pill.success { background: var(--success-bg); color: var(--success-color); }
+.strip-pill.info { background: var(--info-bg); color: var(--info-color); }
+.strip-pill.error { background: var(--error-bg); color: var(--error-color); }
+.strip-pill.neutral { background: var(--neutral-bg); color: var(--neutral-color); }
+.strip-muted { font-size: 11px; color: var(--text-tertiary); white-space: nowrap; }
+.status-strip-refresh {
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 4px;
+}
+.status-strip-refresh:hover { background: var(--neutral-bg); color: var(--text-main); }
+
+.stat-card-clickable {
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.stat-card-clickable:hover { transform: translateY(-1px); }
+.stat-card-clickable:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; border-radius: 8px; }

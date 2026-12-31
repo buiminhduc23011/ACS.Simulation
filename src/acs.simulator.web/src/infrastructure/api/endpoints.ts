@@ -67,5 +67,6 @@ export const ENDPOINTS = {
     get: `${BASE}/config`,
     updateMqtt: `${BASE}/config/mqtt`,
     updateAcsApi: `${BASE}/config/acs-api`,
+    updateCollisionBlocking: `${BASE}/config/collision-blocking`,
   },
 } as const;

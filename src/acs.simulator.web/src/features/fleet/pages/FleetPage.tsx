@@ -10,7 +10,7 @@ import {
   ImportOutlined, ExportOutlined, AppstoreAddOutlined, ClearOutlined,
   VerticalAlignTopOutlined, VerticalAlignBottomOutlined, PercentageOutlined, SettingOutlined,
 } from '@ant-design/icons';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { useFleetStore } from '../../../store/fleetStore';
 import { useLayoutStore } from '../../../store/layoutStore';
@@ -26,7 +26,7 @@ import { ApplyAllConfigModal, type ApplyAllValues } from '../components/ApplyAll
 
 const { Text } = Typography;
 
-type StatusFilter = 'all' | 'online' | 'offline' | 'error';
+type StatusFilter = 'all' | 'online' | 'offline' | 'error' | 'driving' | 'low' | 'stopped';
 
 export const FleetPage: React.FC = () => {
   const agvs = useFleetStore(useShallow((s) => Object.values(s.agvs).sort((a, b) => a.id.localeCompare(b.id))));
@@ -36,6 +36,11 @@ export const FleetPage: React.FC = () => {
     applyMotionToMany, applyActionsToMany, applyBatteryConfigToMany, applyBatteryDrainToMany,
   } = useFleetApi();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const statusParam = searchParams.get('status');
+  const initialStatus: StatusFilter = (['all', 'online', 'offline', 'error', 'driving', 'low', 'stopped'] as StatusFilter[]).includes(statusParam as StatusFilter)
+    ? statusParam as StatusFilter
+    : 'all';
 
   const [modalOpen, setModalOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
@@ -44,7 +49,19 @@ export const FleetPage: React.FC = () => {
   const [editingAgv, setEditingAgv] = useState<ISimAgv | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<React.Key[]>([]);
   const [searchText, setSearchText] = useState('');
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [statusFilter, setStatusFilterState] = useState<StatusFilter>(initialStatus);
+  const setStatusFilter = (value: StatusFilter) => {
+    setStatusFilterState(value);
+    const next = new URLSearchParams(searchParams);
+    if (value === 'all') next.delete('status');
+    else next.set('status', value);
+    setSearchParams(next, { replace: true });
+  };
+  useEffect(() => {
+    const valid = (['all', 'online', 'offline', 'error', 'driving', 'low', 'stopped'] as StatusFilter[]).includes(statusParam as StatusFilter);
+    const next = valid ? statusParam as StatusFilter : 'all';
+    setStatusFilterState((prev) => (prev === next ? prev : next));
+  }, [statusParam]);
   const [mapFilter, setMapFilter] = useState<string | undefined>();
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -68,7 +85,10 @@ export const FleetPage: React.FC = () => {
       const matchStatus = statusFilter === 'all'
         || (statusFilter === 'online' && a.isConnected)
         || (statusFilter === 'offline' && !a.isConnected)
-        || (statusFilter === 'error' && a.status === 'ERROR');
+        || (statusFilter === 'error' && a.status === 'ERROR')
+        || (statusFilter === 'driving' && a.status === 'DRIVING')
+        || (statusFilter === 'low' && (a.batteryLevel ?? 0) <= 20)
+        || (statusFilter === 'stopped' && !a.isRunning);
       const matchMap = !mapFilter || a.mapId === mapFilter;
       return matchSearch && matchStatus && matchMap;
     });
@@ -385,7 +405,10 @@ export const FleetPage: React.FC = () => {
               { value: 'all', label: 'All status' },
               { value: 'online', label: 'Online' },
               { value: 'offline', label: 'Offline' },
+              { value: 'driving', label: 'Driving' },
               { value: 'error', label: 'Error' },
+              { value: 'low', label: 'Low battery' },
+              { value: 'stopped', label: 'Stopped' },
             ]}
           />
           <Select

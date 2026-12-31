@@ -35,10 +35,10 @@ public partial class VirtualAgv
             {
                 case "PICK":
                 case "LIFT":
-                    await Task.Delay(_actionsConfig.LiftDurationMs, ct);
+                    await DelayWithStatePublishAsync(_actionsConfig.LiftDurationMs, ct);
                     applyLoadStateAfterFinished = async () =>
                     {
-                        await Task.Delay(_actionsConfig.LoadStateDelayMs, ct);
+                        await DelayWithStatePublishAsync(_actionsConfig.LoadStateDelayMs, ct);
                         _hasLoad = true;
                         var loadId = GetActionParameterString(action, "loadId") ?? $"LOAD_{DateTime.UtcNow.Ticks}";
                         if (GetActionParameterBool(action, "simLoadMismatch"))
@@ -59,10 +59,10 @@ public partial class VirtualAgv
 
                 case "DROP":
                 case "LOWER":
-                    await Task.Delay(_actionsConfig.LowerDurationMs, ct);
+                    await DelayWithStatePublishAsync(_actionsConfig.LowerDurationMs, ct);
                     applyLoadStateAfterFinished = async () =>
                     {
-                        await Task.Delay(_actionsConfig.LoadStateDelayMs, ct);
+                        await DelayWithStatePublishAsync(_actionsConfig.LoadStateDelayMs, ct);
                         var loadId = GetActionParameterString(action, "loadId");
                         var loadType = GetActionParameterString(action, "loadType");
                         var loadPosition = GetActionParameterString(action, "loadPosition");
@@ -91,7 +91,7 @@ public partial class VirtualAgv
                 case "WAIT":
                     var durationParam = action.ActionParameters?.FirstOrDefault(p => p.Key == "duration");
                     int waitMs = durationParam != null ? Convert.ToInt32(durationParam.Value) : 1000;
-                    await Task.Delay(waitMs, ct);
+                    await DelayWithStatePublishAsync(waitMs, ct);
                     _logger.LogInformation("AGV {SerialNumber} waited {Duration}ms", _config.SerialNumber, waitMs);
                     break;
 
@@ -109,19 +109,20 @@ public partial class VirtualAgv
                     _logger.LogInformation("AGV {SerialNumber} simulating generic action {ActionType}",
                         _config.SerialNumber, action.ActionType);
                     var jitter = Random.Shared.Next(-500, 501);
-                    await Task.Delay(_actionsConfig.GenericActionDurationMs + jitter, ct);
+                    await DelayWithStatePublishAsync(_actionsConfig.GenericActionDurationMs + jitter, ct);
                     break;
             }
 
             await WaitWhileActionsHeldAsync(actionState, ct);
-            actionState.ActionStatus = "FINISHED";
-            _logger.LogInformation("AGV {SerialNumber} finished action {ActionType}", _config.SerialNumber, action.ActionType);
-            await PublishStateAsync(true);
 
+            // ACS yêu cầu loads evidence và FINISHED nằm trong cùng một state được chấp nhận.
             if (applyLoadStateAfterFinished != null)
             {
                 await applyLoadStateAfterFinished();
             }
+
+            actionState.ActionStatus = "FINISHED";
+            _logger.LogInformation("AGV {SerialNumber} finished action {ActionType}", _config.SerialNumber, action.ActionType);
         }
         catch (OperationCanceledException)
         {
@@ -139,6 +140,21 @@ public partial class VirtualAgv
         }
 
         await PublishStateAsync(true);
+    }
+
+    // Trong lúc action dài, vẫn gửi state định kỳ để ACS không đánh dấu offline sau 10s.
+    private async Task DelayWithStatePublishAsync(int durationMs, CancellationToken ct)
+    {
+        var remaining = Math.Max(0, durationMs);
+        const int chunkMs = 1000;
+        while (remaining > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var step = Math.Min(chunkMs, remaining);
+            await Task.Delay(step, ct);
+            remaining -= step;
+            if (remaining > 0) await PublishStateAsync(false);
+        }
     }
 
     // Test hook: giữ action ở WAITING và tự publish state trong lúc event loop bị block.
@@ -205,6 +221,7 @@ public partial class VirtualAgv
 
         _logger.LogInformation("AGV {SerialNumber} lift complete", _config.SerialNumber);
         await PublishStateAsync(true);
+        if (!_isRunning) RefreshSnapshot();
     }
 
     private async Task LowerInternalAsync()
@@ -231,6 +248,7 @@ public partial class VirtualAgv
         _hasLoad = _currentState.Loads.Count > 0;
         _logger.LogInformation("AGV {SerialNumber} lower complete", _config.SerialNumber);
         await PublishStateAsync(true);
+        if (!_isRunning) RefreshSnapshot();
     }
 
     private ActionState UpsertActionState(VdaAction action, string status)
@@ -338,7 +356,6 @@ public partial class VirtualAgv
         });
         // Any error injection immediately stops movement
         _isMoving = false;
-        _isRotating = false;
         _currentSpeed = 0.0;
         _currentState.Driving = false;
         ZeroStoppedVelocities();

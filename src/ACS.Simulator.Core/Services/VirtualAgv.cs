@@ -41,6 +41,12 @@ public partial class VirtualAgv : IVirtualAgv
     private Timer? _visualizationTimer;
     private bool _isRunning = false;
     private bool _disposed = false;
+    private volatile VehicleSnapshot? _snapshot;
+    private volatile string? _lastPublishedStateJson;
+    // Chống dồn tick trong channel khi actor bận action.
+    private int _movementTickQueued;
+    private int _stateTickQueued;
+    private int _visualizationTickQueued;
 
     // Không readonly: StopAsync complete channel rồi tạo lại để Start sau đó hoạt động.
     private Channel<AgvCommand> _commandChannel;
@@ -66,7 +72,6 @@ public partial class VirtualAgv : IVirtualAgv
     private double? _arrivalTheta;
     private bool _isReversing;
     private bool _isMoving = false;
-    private bool _isRotating = false;
     private int _currentNodeIndex = -1;
     // Tốc độ thẳng tức thời (m/s) — tăng theo Acceleration, giảm theo Deceleration, kẹp bởi MaxSpeed.
     private double _currentSpeed = 0.0;
@@ -224,6 +229,22 @@ public partial class VirtualAgv : IVirtualAgv
         _mqttClient = factory.CreateMqttClient();
 
         _commandChannel = CreateCommandChannel();
+        _snapshot = CaptureSnapshot();
+    }
+
+    /// <summary>Bản chụp bất biến an toàn để đọc từ thread khác actor.</summary>
+    public VehicleSnapshot GetSnapshot() => _snapshot ?? CaptureSnapshot();
+
+    /// <summary>Clone state đã publish gần nhất (fallback state hiện tại nếu chưa publish).</summary>
+    public Vda5050State GetPublishedStateSnapshot()
+    {
+        var json = _lastPublishedStateJson;
+        if (!string.IsNullOrEmpty(json))
+        {
+            try { return JsonSerializer.Deserialize<Vda5050State>(json) ?? new Vda5050State(); }
+            catch (JsonException) { }
+        }
+        return CurrentState;
     }
 
     private static Channel<AgvCommand> CreateCommandChannel() => Channel.CreateBounded<AgvCommand>(

@@ -108,7 +108,9 @@ public partial class VirtualAgv
 
     /// <inheritdoc/>
     public (double MaxSpeed, double Acceleration, double Deceleration) GetMotionConfig()
-        => (_movementConfig.MaxSpeed, _movementConfig.Acceleration, _movementConfig.Deceleration);
+        => _snapshot is { } s
+            ? (s.MaxSpeed, s.Acceleration, s.Deceleration)
+            : (_movementConfig.MaxSpeed, _movementConfig.Acceleration, _movementConfig.Deceleration);
 
     /// <inheritdoc/>
     public void SetActionsConfig(int liftDurationMs, int lowerDurationMs, int genericActionDurationMs, int loadStateDelayMs)
@@ -116,12 +118,14 @@ public partial class VirtualAgv
 
     /// <inheritdoc/>
     public (int LiftDurationMs, int LowerDurationMs, int GenericActionDurationMs, int LoadStateDelayMs) GetActionsConfig()
-        => (_actionsConfig.LiftDurationMs, _actionsConfig.LowerDurationMs, _actionsConfig.GenericActionDurationMs, _actionsConfig.LoadStateDelayMs);
+        => _snapshot is { } s
+            ? (s.LiftDurationMs, s.LowerDurationMs, s.GenericActionDurationMs, s.LoadStateDelayMs)
+            : (_actionsConfig.LiftDurationMs, _actionsConfig.LowerDurationMs, _actionsConfig.GenericActionDurationMs, _actionsConfig.LoadStateDelayMs);
 
     /// <summary>AGV stop thì event loop không chạy — ghi pin trực tiếp để cập nhật ngay.</summary>
     public void SetBatteryLevel(double level)
     {
-        if (!_isRunning) { ApplyBatteryLevel(level); return; }
+        if (!_isRunning) { ApplyBatteryLevel(level); RefreshSnapshot(); return; }
         _commandChannel.Writer.TryWrite(new SetBatteryCmd(level));
     }
 
@@ -134,7 +138,7 @@ public partial class VirtualAgv
     }
 
     /// <inheritdoc/>
-    public double GetFullChargeHours() => _batteryConfig.FullChargeHours;
+    public double GetFullChargeHours() => _snapshot?.FullChargeHours ?? _batteryConfig.FullChargeHours;
 
     private void ApplyBatteryChargeHours(double fullChargeHours)
     {
@@ -150,7 +154,7 @@ public partial class VirtualAgv
     }
 
     /// <inheritdoc/>
-    public double GetContinuousOperatingHours() => _batteryConfig.ContinuousOperatingHours;
+    public double GetContinuousOperatingHours() => _snapshot?.ContinuousOperatingHours ?? _batteryConfig.ContinuousOperatingHours;
 
     private void ApplyBatteryDrainHours(double continuousOperatingHours)
     {
@@ -189,8 +193,17 @@ public partial class VirtualAgv
         catch (TimeoutException) { return false; }
     }
     public void ClearOrderState() => _commandChannel.Writer.TryWrite(new ClearOrderStateCmd());
-    public async Task LiftAsync()              { _commandChannel.Writer.TryWrite(new LiftCmd()); await Task.CompletedTask; }
-    public async Task LowerAsync()             { _commandChannel.Writer.TryWrite(new LowerCmd()); await Task.CompletedTask; }
+    public async Task LiftAsync()
+    {
+        if (!_isRunning) await LiftInternalAsync();
+        else _commandChannel.Writer.TryWrite(new LiftCmd());
+    }
+
+    public async Task LowerAsync()
+    {
+        if (!_isRunning) await LowerInternalAsync();
+        else _commandChannel.Writer.TryWrite(new LowerCmd());
+    }
 
     /// <summary>
     /// Test hook: giữ action ở WAITING cho tới khi tắt. Ghi trực tiếp volatile flag
@@ -251,8 +264,14 @@ public partial class VirtualAgv
     }
     public async Task<int> ClearLoadsAsync()
     {
-        // Loop không chạy thì command chỉ nằm chờ trong channel — trả -1 thay vì treo caller.
-        if (!_isRunning) return -1;
+        if (!_isRunning)
+        {
+            var count = _currentState.Loads.Count;
+            _currentState.Loads.Clear();
+            _hasLoad = false;
+            RefreshSnapshot();
+            return count;
+        }
 
         var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_commandChannel.Writer.TryWrite(new ClearLoadsCmd(completion)))
@@ -266,9 +285,17 @@ public partial class VirtualAgv
 
     public void SetPosition(double x, double y, double theta, string mapId)
     {
+        var resolvedMapId = ResolveInboundMapId(mapId);
+        // Loop không chạy thì áp dụng trực tiếp để teleport AGV đang stop vẫn có hiệu lực.
+        if (!_isRunning)
+        {
+            SetPositionInternal(x, y, theta, resolvedMapId);
+            RefreshSnapshot();
+            return;
+        }
         // Cập nhật trước khi xếp lệnh để timer không dừng xe giữa lúc kéo.
         _lastManualPositionUpdate = _timeProvider.GetUtcNow().UtcDateTime;
-        _commandChannel.Writer.TryWrite(new SetPositionCmd(x, y, theta, ResolveInboundMapId(mapId)));
+        _commandChannel.Writer.TryWrite(new SetPositionCmd(x, y, theta, resolvedMapId));
     }
 
     private void SetPositionInternal(double x, double y, double theta, string mapId)
@@ -283,7 +310,7 @@ public partial class VirtualAgv
         _currentState.LastNodeId = ResolveNearestNodeIdOnCurrentMap() ?? string.Empty;
         UpdateManualVelocity(previousX, previousY, previousTheta, now);
         _lastManualPositionUpdate = now;
-        StartManualPositionPublishing();
+        if (_isRunning) StartManualPositionPublishing();
     }
 
     private void ApplyInitializedPositionInternal(

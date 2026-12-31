@@ -16,6 +16,8 @@ import { useFleetStore } from '../store/fleetStore';
 import { useLayoutStore } from '../store/layoutStore';
 import { useSimulatorSignalR } from '../infrastructure/signalr/useSimulatorSignalR';
 import { useTheme } from '../contexts/ThemeContext';
+import { SystemStatusStrip } from '../shared/ui/SystemStatusStrip';
+import { ErrorBoundary } from '../shared/ui/ErrorBoundary';
 
 const { Sider, Content, Header } = Layout;
 const { Text } = Typography;
@@ -146,8 +148,9 @@ export const AppLayout: React.FC<Props> = ({ children }) => {
           </Flex>
         </Header>
 
-        <Content style={{ padding: '16px 20px 24px', overflow: 'auto', height: 'calc(100vh - 56px)', boxSizing: 'border-box' }}>
-          {children}
+        <SystemStatusStrip />
+        <Content style={{ padding: '16px 20px 24px', overflow: 'auto', height: 'calc(100vh - 56px - 36px)', boxSizing: 'border-box' }}>
+          <ErrorBoundary key={location.pathname}>{children}</ErrorBoundary>
         </Content>
       </Layout>
     </Layout>

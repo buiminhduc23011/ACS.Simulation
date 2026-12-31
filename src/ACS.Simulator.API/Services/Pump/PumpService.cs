@@ -150,7 +150,21 @@ public sealed class PumpService
             warnRpm = _warnRequestsPerMinute;
             target = _targetRunning;
             ids = [.. _workflowIds];
-            runtimes = _runtimes.Values.OrderBy(r => r.WorkflowId).ToList();
+            // Clone ra snapshot để serializer không đọc object đang bị worker sửa.
+            runtimes = _runtimes.Values.OrderBy(r => r.WorkflowId).Select(r => new WorkflowRuntime
+            {
+                WorkflowId = r.WorkflowId,
+                LastTransactionId = r.LastTransactionId,
+                LastState = r.LastState,
+                LastStateCode = r.LastStateCode,
+                PendingReason = r.PendingReason,
+                AgvName = r.AgvName,
+                CommandAccepted = r.CommandAccepted,
+                LastCheckedAt = r.LastCheckedAt,
+                Note = r.Note,
+                StartedCount = r.StartedCount,
+                NextPollAtUtc = r.NextPollAtUtc
+            }).ToList();
             events = [.. _events];
             baseUrl = EffectiveBaseUrl;
         }
@@ -956,6 +970,7 @@ public sealed class PumpService
             var json = JsonDocument.Parse(body).RootElement;
             var txId = TryGetProperty(json, "transactionId", out var tx) ? tx.GetInt64() : 0L;
             var status = TryGetProperty(json, "status", out var st) ? st.GetString() ?? "?" : "?";
+            if (txId <= 0) throw new InvalidOperationException("start response missing transactionId");
             return new StartedWorkflow(txId, status);
         }
     }
@@ -1289,7 +1304,10 @@ public sealed class PumpService
         };
         try
         {
-            File.WriteAllText(_stateFile, JsonSerializer.Serialize(state, JsonOptions));
+            var json = JsonSerializer.Serialize(state, JsonOptions);
+            var tempFile = _stateFile + ".tmp";
+            File.WriteAllText(tempFile, json);
+            File.Move(tempFile, _stateFile, overwrite: true);
         }
         catch
         {

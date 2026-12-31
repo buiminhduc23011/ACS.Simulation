@@ -44,7 +44,9 @@ public class FleetPersistenceService
             };
 
             var json = JsonSerializer.Serialize(data, JsonOptions);
-            await File.WriteAllTextAsync(_filePath, json);
+            var tempFile = _filePath + ".tmp";
+            await File.WriteAllTextAsync(tempFile, json);
+            File.Move(tempFile, _filePath, overwrite: true);
 
             _logger.LogInformation("[FleetPersistence] Saved {Count} AGV(s) to {Path}", data.Agvs.Count, _filePath);
         }

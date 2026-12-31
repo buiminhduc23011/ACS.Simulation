@@ -88,25 +88,35 @@ export const DashboardPage: React.FC = () => {
     [agvs]);
 
   const statCards = [
-    { title: 'Total AGVs', value: stats.total, icon: <RobotOutlined />, color: 'var(--primary-color)' },
-    { title: 'Online', value: stats.online, icon: <CheckCircleOutlined />, color: 'var(--success-color)' },
-    { title: 'Driving', value: stats.driving, icon: <RocketOutlined />, color: 'var(--info-color)' },
-    { title: 'Errors', value: stats.errors, icon: <WarningOutlined />, color: 'var(--error-color)' },
-    { title: 'Avg Battery', value: `${stats.avgBattery.toFixed(0)}%`, icon: <PercentageOutlined />, color: 'var(--warning-color)' },
+    { title: 'Total AGVs', value: stats.total, icon: <RobotOutlined />, color: 'var(--primary-color)', filter: 'all' },
+    { title: 'Online', value: stats.online, icon: <CheckCircleOutlined />, color: 'var(--success-color)', filter: 'online' },
+    { title: 'Driving', value: stats.driving, icon: <RocketOutlined />, color: 'var(--info-color)', filter: 'driving' },
+    { title: 'Errors', value: stats.errors, icon: <WarningOutlined />, color: 'var(--error-color)', filter: 'error' },
+    { title: 'Avg Battery', value: `${stats.avgBattery.toFixed(0)}%`, icon: <PercentageOutlined />, color: 'var(--warning-color)', filter: 'low' },
   ];
 
   return (
     <div>
       <Flex gap={16} wrap style={{ marginBottom: 16 }}>
         {statCards.map((s) => (
-          <SectionCard key={s.title} uiVariant="compact" style={{ flex: '1 1 160px' }}>
-            <Statistic
-              title={<Text className="stat-title">{s.title}</Text>}
-              value={s.value}
-              prefix={<span style={{ color: s.color, marginRight: 4 }}>{s.icon}</span>}
-              valueStyle={{ fontSize: 22, fontWeight: 700, color: 'var(--text-main)' }}
-            />
-          </SectionCard>
+          <div
+            key={s.title}
+            className="stat-card-clickable"
+            role="button"
+            tabIndex={0}
+            onClick={() => navigate(`/fleet?status=${s.filter}`)}
+            onKeyDown={(e) => { if (e.key === 'Enter') navigate(`/fleet?status=${s.filter}`); }}
+            style={{ flex: '1 1 160px' }}
+          >
+            <SectionCard uiVariant="compact">
+              <Statistic
+                title={<Text className="stat-title">{s.title}</Text>}
+                value={s.value}
+                prefix={<span style={{ color: s.color, marginRight: 4 }}>{s.icon}</span>}
+                valueStyle={{ fontSize: 22, fontWeight: 700, color: 'var(--text-main)' }}
+              />
+            </SectionCard>
+          </div>
         ))}
       </Flex>
 

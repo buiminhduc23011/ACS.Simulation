@@ -74,18 +74,28 @@ public partial class VirtualAgv
     private DateTime _lastStatePublishAt = DateTime.MinValue;
     private string _lastStatePublishKey = string.Empty;
 
-    // Giữ các thay đổi action ngay cả khi xe chưa đổi vị trí sau khi nhận cancel.
+    // Key phải bao phủ mọi field vận hành để không gộp mất thay đổi quan trọng.
     private string BuildStatePublishKey()
-        => string.Concat(
-            _currentState.Driving ? "D" : "d",
-            _currentState.Paused == true ? "P" : "p",
-            "|e", _currentState.Errors.Count,
-            "|", _currentState.OrderId ?? "",
-            "#", _currentState.OrderUpdateId,
-            "@", _currentState.LastNodeId ?? "",
-            ":", _currentState.LastNodeSequenceId,
-            "|", _currentState.NewBaseRequest,
-            "|", string.Join(",", _currentState.ActionStates.Select(a => $"{a.ActionId}:{a.ActionStatus}")));
+    {
+        var state = _currentState;
+        return string.Concat(
+            state.Driving ? "D" : "d",
+            state.Paused ? "P" : "p",
+            "|m", state.OperatingMode ?? "",
+            "|e", state.Errors.Count, ":", string.Join(";", state.Errors.Select(e => $"{e.ErrorType}/{e.ErrorLevel}/{e.ErrorDescription}")),
+            "|s", state.SafetyState?.EStop ?? "", "/", state.SafetyState?.FieldViolation == true ? "1" : "0",
+            "|", state.OrderId ?? "",
+            "#", state.OrderUpdateId,
+            "@", state.LastNodeId ?? "",
+            ":", state.LastNodeSequenceId,
+            "|", state.NewBaseRequest,
+            "|b", state.BatteryState?.BatteryCharge.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) ?? "",
+            state.BatteryState?.Charging == true ? "C" : "c",
+            "|l", string.Join(";", state.Loads.Select(l => $"{l.LoadId}/{l.LoadType}/{l.LoadPosition}")),
+            "|n", string.Join(";", state.NodeStates.Select(n => $"{n.SequenceId}:{n.Released}")),
+            "|g", string.Join(";", state.EdgeStates.Select(e => $"{e.SequenceId}:{e.Released}")),
+            "|a", string.Join(",", state.ActionStates.Select(a => $"{a.ActionId}:{a.ActionStatus}")));
+    }
 
     private async Task PublishStateAsync(bool immediate)
     {
@@ -142,6 +152,7 @@ public partial class VirtualAgv
 
             await _mqttClient.PublishAsync(message);
 
+            _lastPublishedStateJson = json;
             _lastStatePublishAt = _timeProvider.GetUtcNow().UtcDateTime;
             _lastStatePublishKey = BuildStatePublishKey();
         }

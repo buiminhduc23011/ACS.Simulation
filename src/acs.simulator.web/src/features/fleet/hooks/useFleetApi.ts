@@ -1,128 +1,117 @@
 import { useCallback } from 'react';
 import { message } from 'antd';
-import apiClient from '../../../infrastructure/api/apiClient';
-import { ENDPOINTS } from '../../../infrastructure/api/endpoints';
-import type {
-  ISimAgv, ICreateAgvRequest, IInboundMqttMessage, ISimMapInfo, ISimMapNode,
-  IBulkCreateRequest, IBulkCreateResult,
-} from '../../../types/agv';
 import { useFleetStore } from '../../../store/fleetStore';
+import type { ICreateAgvRequest, IInboundMqttMessage, ISimMapNode } from '../../../types/agv';
+import { fleetApi } from '../api/fleetApi';
+import { controlApi } from '../api/controlApi';
 
+/** Facade hook cho Fleet/Control: gọi API module và đồng bộ fleet store + toast. */
 export function useFleetApi() {
   const { setFleet, removeAgv } = useFleetStore();
 
   const fetchFleet = useCallback(async () => {
-    const res = await apiClient.get<ISimAgv[]>(ENDPOINTS.agvs.list);
-    setFleet(res.data);
+    setFleet(await fleetApi.fetchFleet());
   }, [setFleet]);
 
   const createAgv = useCallback(async (req: ICreateAgvRequest) => {
-    await apiClient.post(ENDPOINTS.agvs.create, req);
+    await fleetApi.createAgv(req);
     message.success(`AGV ${req.serialNumber} created`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const updateAgv = useCallback(async (id: string, req: ICreateAgvRequest) => {
-    await apiClient.put(ENDPOINTS.agvs.update(id), req);
+    await fleetApi.updateAgv(id, req);
     message.success(`AGV ${req.serialNumber} updated`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const deleteAgv = useCallback(async (id: string) => {
-    await apiClient.delete(ENDPOINTS.agvs.delete(id));
+    await fleetApi.deleteAgv(id);
     removeAgv(id);
     message.success(`AGV ${id} deleted`);
   }, [removeAgv]);
 
   const startAgv = useCallback(async (id: string) => {
-    await apiClient.post(ENDPOINTS.agvs.start(id));
+    await fleetApi.startAgv(id);
     message.success(`AGV ${id} started`);
   }, []);
 
   const stopAgv = useCallback(async (id: string) => {
-    await apiClient.post(ENDPOINTS.agvs.stop(id));
+    await fleetApi.stopAgv(id);
     message.success(`AGV ${id} stopped`);
   }, []);
 
-  const setPosition = useCallback(async (id: string, x: number, y: number, theta: number, mapId: string) => {
-    await apiClient.post(ENDPOINTS.control.position(id), { x, y, theta, mapId });
-  }, []);
+  const setPosition = useCallback((id: string, x: number, y: number, theta: number, mapId: string) =>
+    controlApi.setPosition(id, x, y, theta, mapId), []);
 
-  const setBattery = useCallback(async (id: string, batteryLevel: number, _charging: boolean) => {
-    // Backend SetBatteryRequest binds to `Level` (not `batteryLevel`).
-    // The `charging` flag has no corresponding backend DTO field and is intentionally omitted.
-    await apiClient.post(ENDPOINTS.control.battery(id), { level: batteryLevel });
-  }, []);
+  const setBattery = useCallback((id: string, batteryLevel: number, _charging: boolean) =>
+    controlApi.setBattery(id, batteryLevel), []);
 
   const setBatteryConfig = useCallback(async (id: string, fullChargeHours: number) => {
-    await apiClient.post(ENDPOINTS.control.batteryConfig(id), { fullChargeHours });
+    await controlApi.setBatteryConfig(id, fullChargeHours);
     message.success(`AGV ${id} sạc đầy sau ${fullChargeHours}h`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const setBatteryDrainConfig = useCallback(async (id: string, continuousOperatingHours: number) => {
-    await apiClient.post(ENDPOINTS.control.batteryDrainConfig(id), { continuousOperatingHours });
+    await controlApi.setBatteryDrainConfig(id, continuousOperatingHours);
     message.success(`AGV ${id} chạy liên tục ${continuousOperatingHours}h thì hết pin`);
     await fetchFleet();
   }, [fetchFleet]);
 
-  const setSpeed = useCallback(async (id: string, speed: number) => {
-    await apiClient.post(ENDPOINTS.control.speed(id), { speed });
-  }, []);
+  const setSpeed = useCallback((id: string, speed: number) => controlApi.setSpeed(id, speed), []);
 
   const setMotionConfig = useCallback(async (id: string, maxSpeed: number, acceleration: number, deceleration: number) => {
-    await apiClient.post(ENDPOINTS.control.motionConfig(id), { maxSpeed, acceleration, deceleration });
+    await controlApi.setMotionConfig(id, maxSpeed, acceleration, deceleration);
     message.success(`AGV ${id} motion: max ${maxSpeed} m/s, accel ${acceleration}, decel ${deceleration}`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const setActionsConfig = useCallback(async (id: string, liftDurationMs: number, lowerDurationMs: number, genericActionDurationMs: number, loadStateDelayMs: number) => {
-    await apiClient.post(ENDPOINTS.control.actionsConfig(id), { liftDurationMs, lowerDurationMs, genericActionDurationMs, loadStateDelayMs });
+    await controlApi.setActionsConfig(id, liftDurationMs, lowerDurationMs, genericActionDurationMs, loadStateDelayMs);
     message.success(`AGV ${id} action durations updated`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const addError = useCallback(async (id: string, errorType: string, errorDescription: string, errorLevel: string) => {
-    await apiClient.post(ENDPOINTS.control.addError(id), { errorType, description: errorDescription, errorLevel });
+    await controlApi.addError(id, errorType, errorDescription, errorLevel);
     message.warning(`Error added to ${id}`);
   }, []);
 
   const clearErrors = useCallback(async (id: string) => {
-    await apiClient.delete(ENDPOINTS.control.clearErrors(id));
+    await controlApi.clearErrors(id);
     message.success(`Errors cleared for ${id}`);
   }, []);
 
   const injectTemplate = useCallback(async (id: string, templateName: string) => {
-    await apiClient.post(ENDPOINTS.control.injectTemplate(id), { templateName });
+    await controlApi.injectTemplate(id, templateName);
     message.warning(`Template "${templateName}" injected on ${id}`);
   }, []);
 
   const liftAgv = useCallback(async (id: string) => {
-    await apiClient.post(ENDPOINTS.control.lift(id));
+    await controlApi.lift(id);
     message.success(`AGV ${id} lifted`);
   }, []);
 
   const lowerAgv = useCallback(async (id: string) => {
-    await apiClient.post(ENDPOINTS.control.lower(id));
+    await controlApi.lower(id);
     message.success(`AGV ${id} lowered`);
   }, []);
 
   const clearLoads = useCallback(async (id: string) => {
-    const res = await apiClient.delete<{ cleared: number }>(ENDPOINTS.control.clearLoads(id));
-    message.success(`AGV ${id} cleared ${res.data.cleared} load state(s)`);
+    const data = await controlApi.clearLoads(id);
+    message.success(`AGV ${id} cleared ${data.cleared} load state(s)`);
     await fetchFleet();
   }, [fetchFleet]);
 
-  const disconnect = useCallback(async (id: string, durationMs: number = 30000) => {
-    // Backend TriggerDisconnect requires [FromBody] DisconnectRequest(int DurationMs).
-    // Posting without a body causes 400 Bad Request under default ApiController binding rules.
-    await apiClient.post(ENDPOINTS.control.disconnect(id), { durationMs });
+  const disconnect = useCallback(async (id: string, durationMs = 30000) => {
+    await controlApi.disconnect(id, durationMs);
     message.warning(`AGV ${id} disconnected`);
   }, []);
 
   const setOperatingMode = useCallback(async (id: string, mode: string) => {
     try {
-      await apiClient.post(ENDPOINTS.control.operatingMode(id), { mode });
+      await controlApi.setOperatingMode(id, mode);
       message.success(`AGV ${id} → ${mode}`);
       await fetchFleet();
     } catch (err) {
@@ -132,144 +121,98 @@ export function useFleetApi() {
   }, [fetchFleet]);
 
   const clearOrderState = useCallback(async (id: string) => {
-    await apiClient.post(ENDPOINTS.control.clearOrder(id));
+    await controlApi.clearOrderState(id);
     message.success(`AGV ${id} cleared order state`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const setActionHold = useCallback(async (id: string, enabled: boolean) => {
-    await apiClient.post(ENDPOINTS.control.actionHold(id), { enabled });
+    await controlApi.setActionHold(id, enabled);
     message.success(`AGV ${id} action hold ${enabled ? 'ON' : 'OFF'}`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const setOrderEchoDelay = useCallback(async (id: string, delaySeconds: number) => {
-    await apiClient.post(ENDPOINTS.control.orderEchoDelay(id), { delaySeconds });
+    await controlApi.setOrderEchoDelay(id, delaySeconds);
     message.success(delaySeconds > 0 ? `AGV ${id} nghẽn mạng ${delaySeconds}s` : `AGV ${id} tắt giả lập nghẽn`);
     await fetchFleet();
   }, [fetchFleet]);
 
-  const fetchInboundMessages = useCallback(async (id: string) => {
-    const res = await apiClient.get<IInboundMqttMessage[]>(ENDPOINTS.control.inboundMessages(id));
-    return res.data;
-  }, []);
+  const fetchInboundMessages = useCallback((id: string): Promise<IInboundMqttMessage[]> =>
+    controlApi.fetchInboundMessages(id), []);
 
-  // Gói state VDA5050 AGV đang publish — raw JSON cho tab Outbound
-  const fetchOutboundState = useCallback(async (id: string): Promise<Record<string, unknown> | null> => {
-    try {
-      const res = await apiClient.get(ENDPOINTS.control.statePayload(id));
-      return res.data;
-    } catch {
-      return null;
-    }
-  }, []);
+  const fetchOutboundState = useCallback((id: string): Promise<Record<string, unknown> | null> =>
+    controlApi.fetchOutboundState(id), []);
 
-  const fetchMapNodes = useCallback(async (): Promise<{ mapId: string; mapName: string; nodes: ISimMapNode[] }[]> => {
-    const maps = (await apiClient.get<ISimMapInfo[]>(ENDPOINTS.maps.list)).data ?? [];
-    const results = await Promise.all(maps.map(async (m) => ({
-      mapId: m.mapId,
-      mapName: m.mapName || m.mapId,
-      nodes: (await apiClient.get<ISimMapNode[]>(ENDPOINTS.maps.nodes(m.mapId))).data ?? [],
-    })));
-    return results;
-  }, []);
+  const fetchMapNodes = useCallback((): Promise<{ mapId: string; mapName: string; nodes: ISimMapNode[] }[]> =>
+    controlApi.fetchMapNodes(), []);
 
-  // ── Bulk ops: ids = undefined → toàn bộ fleet ──────────────────────
-
-  const bulkCreate = useCallback(async (req: IBulkCreateRequest): Promise<IBulkCreateResult> => {
-    const res = await apiClient.post<IBulkCreateResult>(ENDPOINTS.fleet.bulkCreate, req);
+  const bulkCreate = useCallback(async (req: Parameters<typeof fleetApi.bulkCreate>[0]) => {
+    const res = await fleetApi.bulkCreate(req);
     await fetchFleet();
-    return res.data;
+    return res;
   }, [fetchFleet]);
 
   const startMany = useCallback(async (ids?: string[]) => {
-    const res = await apiClient.post<{ started: number; total: number }>(
-      ENDPOINTS.fleet.bulkStart, ids?.length ? { ids } : undefined);
-    message.success(`Started ${res.data.started}/${res.data.total} AGVs`);
+    const res = await fleetApi.startMany(ids);
+    message.success(`Started ${res.started}/${res.total} AGVs`);
   }, []);
 
   const stopMany = useCallback(async (ids?: string[]) => {
-    const res = await apiClient.post<{ stopped: number }>(
-      ENDPOINTS.fleet.bulkStop, ids?.length ? { ids } : undefined);
-    message.success(`Stopped ${res.data.stopped} AGVs`);
+    const res = await fleetApi.stopMany(ids);
+    message.success(`Stopped ${res.stopped} AGVs`);
   }, []);
 
   const deleteMany = useCallback(async (ids?: string[]) => {
-    const res = await apiClient.post<{ deleted: number }>(
-      ENDPOINTS.fleet.bulkDelete, ids?.length ? { ids } : undefined);
-    message.success(`Deleted ${res.data.deleted} AGVs`);
+    const res = await fleetApi.deleteMany(ids);
+    message.success(`Deleted ${res.deleted} AGVs`);
     await fetchFleet();
   }, [fetchFleet]);
 
-  /** Nâng hàng fleet — ids rỗng = toàn bộ. */
   const liftMany = useCallback(async (ids?: string[]) => {
-    const res = await apiClient.post<{ lifted: number; total: number }>(
-      ENDPOINTS.fleet.bulkLift, ids?.length ? { ids } : undefined);
-    message.success(`Lifted ${res.data.lifted}/${res.data.total} AGVs`);
+    const res = await fleetApi.liftMany(ids);
+    message.success(`Lifted ${res.lifted}/${res.total} AGVs`);
   }, []);
 
-  /** Hạ hàng fleet — ids rỗng = toàn bộ. */
   const lowerMany = useCallback(async (ids?: string[]) => {
-    const res = await apiClient.post<{ lowered: number; total: number }>(
-      ENDPOINTS.fleet.bulkLower, ids?.length ? { ids } : undefined);
-    message.success(`Lowered ${res.data.lowered}/${res.data.total} AGVs`);
+    const res = await fleetApi.lowerMany(ids);
+    message.success(`Lowered ${res.lowered}/${res.total} AGVs`);
   }, []);
-  /** Bơm pin fleet — ids rỗng = toàn bộ, level mặc định 100%. */
+
   const refillBatteryMany = useCallback(async (ids?: string[], level?: number) => {
-    const res = await apiClient.post<{ updated: number; level: number }>(
-      ENDPOINTS.fleet.bulkBattery,
-      { ids: ids?.length ? ids : undefined, level: level ?? 100 });
-    message.success(`Battery set to ${res.data.level}% on ${res.data.updated} AGVs`);
+    const res = await fleetApi.refillBatteryMany(ids, level);
+    message.success(`Battery set to ${res.level}% on ${res.updated} AGVs`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const applyMotionToMany = useCallback(async (ids: string[] | undefined, maxSpeed: number, acceleration: number, deceleration: number) => {
-    const res = await apiClient.post<{ updated: number; total: number }>(
-      ENDPOINTS.fleet.bulkMotionConfig,
-      { ids: ids?.length ? ids : undefined, maxSpeed, acceleration, deceleration });
-    message.success(`Motion áp cho ${res.data.updated}/${res.data.total} AGV`);
+    const res = await fleetApi.applyMotion(ids, maxSpeed, acceleration, deceleration);
+    message.success(`Motion áp cho ${res.updated}/${res.total} AGV`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const applyActionsToMany = useCallback(async (ids: string[] | undefined, liftDurationMs: number, lowerDurationMs: number, genericActionDurationMs: number, loadStateDelayMs: number) => {
-    const res = await apiClient.post<{ updated: number; total: number }>(
-      ENDPOINTS.fleet.bulkActionsConfig,
-      { ids: ids?.length ? ids : undefined, liftDurationMs, lowerDurationMs, genericActionDurationMs, loadStateDelayMs });
-    message.success(`Actions áp cho ${res.data.updated}/${res.data.total} AGV`);
+    const res = await fleetApi.applyActions(ids, liftDurationMs, lowerDurationMs, genericActionDurationMs, loadStateDelayMs);
+    message.success(`Actions áp cho ${res.updated}/${res.total} AGV`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const applyBatteryConfigToMany = useCallback(async (ids: string[] | undefined, fullChargeHours: number) => {
-    const res = await apiClient.post<{ updated: number; total: number }>(
-      ENDPOINTS.fleet.bulkBatteryConfig,
-      { ids: ids?.length ? ids : undefined, fullChargeHours });
-    message.success(`Sạc đầy ${fullChargeHours}h áp cho ${res.data.updated}/${res.data.total} AGV`);
+    const res = await fleetApi.applyBatteryConfig(ids, fullChargeHours);
+    message.success(`Sạc đầy ${fullChargeHours}h áp cho ${res.updated}/${res.total} AGV`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const applyBatteryDrainToMany = useCallback(async (ids: string[] | undefined, continuousOperatingHours: number) => {
-    const res = await apiClient.post<{ updated: number; total: number }>(
-      ENDPOINTS.fleet.bulkBatteryDrainConfig,
-      { ids: ids?.length ? ids : undefined, continuousOperatingHours });
-    message.success(`Chạy liên tục ${continuousOperatingHours}h áp cho ${res.data.updated}/${res.data.total} AGV`);
+    const res = await fleetApi.applyBatteryDrain(ids, continuousOperatingHours);
+    message.success(`Chạy liên tục ${continuousOperatingHours}h áp cho ${res.updated}/${res.total} AGV`);
     await fetchFleet();
   }, [fetchFleet]);
 
-  /** Import tạo lần lượt từng AGV — trả về số thành công + lỗi theo serial. */
   const importAgvs = useCallback(async (reqs: ICreateAgvRequest[]) => {
-    const created: string[] = [];
-    const failed: { serial: string; message: string }[] = [];
-    for (const req of reqs) {
-      try {
-        await apiClient.post(ENDPOINTS.agvs.create, req);
-        created.push(req.serialNumber);
-      } catch (err: unknown) {
-        const msg = (err as { response?: { data?: { message?: string } } })?.response?.data?.message;
-        failed.push({ serial: req.serialNumber, message: msg ?? 'request failed' });
-      }
-    }
+    const result = await fleetApi.importAgvs(reqs);
     await fetchFleet();
-    return { created, failed };
+    return result;
   }, [fetchFleet]);
 
   return {
@@ -279,5 +222,4 @@ export function useFleetApi() {
     bulkCreate, startMany, stopMany, deleteMany, importAgvs, refillBatteryMany, liftMany, lowerMany,
     applyMotionToMany, applyActionsToMany, applyBatteryConfigToMany, applyBatteryDrainToMany,
   };
-
 }

@@ -12,15 +12,18 @@ public partial class VirtualAgv
         _isRunning = true;
         _loopCts = new CancellationTokenSource();
 
-        // Khi action bị giữ, vòng chờ tự gửi state để tránh tích lũy tick.
+        // Mỗi loại tick chỉ giữ tối đa 1 lệnh chờ để actor bận action không bị dồn tick.
+        _movementTickQueued = 0;
+        _stateTickQueued = 0;
+        _visualizationTickQueued = 0;
         _statePublishTimer = new Timer(
-            _ => { if (!_actionHoldBlocking) _commandChannel.Writer.TryWrite(new StatePublishTickCmd(false)); },
+            _ => EnqueueTickOnce(ref _stateTickQueued, new StatePublishTickCmd(false)),
             null,
             TimeSpan.FromMilliseconds(_statePublishConfig.PeriodicInterval),
             TimeSpan.FromMilliseconds(_statePublishConfig.PeriodicInterval));
 
         _movementTimer = new Timer(
-            _ => { if (!_actionHoldBlocking) _commandChannel.Writer.TryWrite(MovementTickCmd.Instance); },
+            _ => EnqueueTickOnce(ref _movementTickQueued, MovementTickCmd.Instance),
             null,
             TimeSpan.FromMilliseconds(_movementConfig.MovementUpdateInterval),
             TimeSpan.FromMilliseconds(_movementConfig.MovementUpdateInterval));
@@ -28,6 +31,7 @@ public partial class VirtualAgv
         _eventLoopTask = Task.Run(() => RunEventLoopAsync(_loopCts.Token));
 
         _logger.LogInformation("{Serial} started", _config.SerialNumber);
+        RefreshSnapshot();
         await Task.CompletedTask;
     }
 
@@ -82,7 +86,16 @@ public partial class VirtualAgv
 
         // Lần khởi động sau cần kênh mới vì kênh cũ đã đóng.
         _commandChannel = CreateCommandChannel();
+        RefreshSnapshot();
         _logger.LogInformation("{Serial} stopped", _config.SerialNumber);
+    }
+
+    private void EnqueueTickOnce(ref int pendingFlag, AgvCommand command)
+    {
+        if (_actionHoldBlocking) return;
+        if (Interlocked.Exchange(ref pendingFlag, 1) != 0) return;
+        if (!_commandChannel.Writer.TryWrite(command))
+            Interlocked.Exchange(ref pendingFlag, 0);
     }
 
     private void StopTimers()
@@ -123,6 +136,7 @@ public partial class VirtualAgv
                 try
                 {
                     await DispatchCommandAsync(cmd);
+                    RefreshSnapshot();
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -147,14 +161,17 @@ public partial class VirtualAgv
         switch (cmd)
         {
             case MovementTickCmd:
+                Interlocked.Exchange(ref _movementTickQueued, 0);
                 await UpdateMovementAsync();
                 break;
 
             case StatePublishTickCmd s:
+                Interlocked.Exchange(ref _stateTickQueued, 0);
                 await PublishStateAsync(s.Immediate);
                 break;
 
             case VisualizationTickCmd:
+                Interlocked.Exchange(ref _visualizationTickQueued, 0);
                 await PublishVisualizationAsync();
                 break;
 
@@ -181,6 +198,7 @@ public partial class VirtualAgv
 
             case SetBatteryCmd b:
                 ApplyBatteryLevel(b.Level);
+                await PublishStateAsync(true);
                 break;
 
             case SetBatteryChargeCmd bc:
@@ -217,7 +235,6 @@ public partial class VirtualAgv
                     ErrorLevel = a.ErrorLevel,
                     ErrorDescription = a.Description
                 });
-                _isRotating = false;
                 PauseMovement();
                 _logger.LogWarning("{Serial} stopped due to {Type} ({Level})", _config.SerialNumber, a.ErrorType, a.ErrorLevel);
                 await PublishStateAsync(true);
@@ -319,8 +336,9 @@ public partial class VirtualAgv
     private void StartVisualizationTimer()
     {
         if (_visualizationTimer != null) return;
+        _visualizationTickQueued = 0;
         _visualizationTimer = new Timer(
-            _ => _commandChannel.Writer.TryWrite(VisualizationTickCmd.Instance),
+            _ => EnqueueTickOnce(ref _visualizationTickQueued, VisualizationTickCmd.Instance),
             null,
             TimeSpan.FromMilliseconds(_movementConfig.VisualizationPublishInterval),
             TimeSpan.FromMilliseconds(_movementConfig.VisualizationPublishInterval));

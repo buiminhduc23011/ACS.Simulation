@@ -28,8 +28,7 @@ public class SimulatorService
     private readonly SemaphoreSlim _lock = new(1, 1);
     private System.Threading.Timer? _saveDebounceTimer;
     private static readonly TimeSpan SaveDebounceDelay = TimeSpan.FromMilliseconds(1500);
-
-    public event Action<string, string>? AgvStatusChanged; // (agvId, status)
+    private bool _isRestoring;
     public event Action<FleetEventDto>? FleetEvent;
 
     public SimulatorService(ILogger<SimulatorService> logger, SimulatorConfig config, FleetPersistenceService persistence)
@@ -403,7 +402,9 @@ public class SimulatorService
 
     /// <summary>Gói state VDA5050 hiện tại của AGV (wire format, hiển thị tab Outbound).</summary>
     public Vda5050State? GetPublishedState(string id) =>
-        _fleet.TryGetValue(id, out var agv) ? agv.CurrentState : null;
+        _fleet.TryGetValue(id, out var agv)
+            ? agv is VirtualAgv concrete ? concrete.GetPublishedStateSnapshot() : agv.CurrentState
+            : null;
 
     public async Task<bool> LiftAsync(string id)
     {
@@ -500,54 +501,50 @@ public class SimulatorService
 
     private AgvSummaryDto BuildSummary(string id, IVirtualAgv agv)
     {
-        var state = agv.CurrentState;
-        var pos = state.AgvPosition;
-        var vel = state.Velocity;
+        var snapshot = agv.GetSnapshot();
         _meta.TryGetValue(id, out var meta);
-        var status = !agv.IsConnected ? "OFFLINE"
-            : agv.HasFatalErrors ? "ERROR"
-            : state.Driving ? "DRIVING"
+        var status = !snapshot.IsConnected ? "OFFLINE"
+            : snapshot.HasFatalErrors ? "ERROR"
+            : snapshot.Driving ? "DRIVING"
             : "IDLE";
-        var motion = agv.GetMotionConfig();
-        var actions = agv.GetActionsConfig();
-        var fullChargeHours = agv.GetFullChargeHours();
-        var continuousOperatingHours = agv.GetContinuousOperatingHours();
+        var fullChargeHours = snapshot.FullChargeHours;
+        var continuousOperatingHours = snapshot.ContinuousOperatingHours;
 
         return new AgvSummaryDto(
             Id: id,
-            SerialNumber: agv.SerialNumber,
+            SerialNumber: snapshot.SerialNumber,
             Manufacturer: meta?.Manufacturer ?? "",
-            IpAddress: agv.IpAddress,
-            MacAddress: agv.MacAddress,
+            IpAddress: snapshot.IpAddress,
+            MacAddress: snapshot.MacAddress,
             Status: status,
-            IsConnected: agv.IsConnected,
-            IsRunning: agv.IsRunning,
-            PosX: pos.X,
-            PosY: pos.Y,
-            PosTheta: pos.Theta,
-            MapId: pos.MapId ?? "",
-            BatteryLevel: state.BatteryState.BatteryCharge,
-            IsCharging: state.BatteryState.Charging,
-            HasErrors: agv.HasErrors,
-            ErrorCount: agv.GetErrors().Count,
-            SpeedX: vel.Vx,
-            SpeedY: vel.Vy,
-            LoadCount: state.Loads.Count,
-            OperatingMode: state.OperatingMode,
-            OrderId: state.OrderId ?? "",
-            OrderUpdateId: state.OrderUpdateId,
+            IsConnected: snapshot.IsConnected,
+            IsRunning: snapshot.IsRunning,
+            PosX: snapshot.X,
+            PosY: snapshot.Y,
+            PosTheta: snapshot.Theta,
+            MapId: snapshot.MapId ?? "",
+            BatteryLevel: snapshot.BatteryLevel,
+            IsCharging: snapshot.Charging,
+            HasErrors: snapshot.HasErrors,
+            ErrorCount: snapshot.Errors.Count,
+            SpeedX: snapshot.Vx,
+            SpeedY: snapshot.Vy,
+            LoadCount: snapshot.Loads.Count,
+            OperatingMode: snapshot.OperatingMode,
+            OrderId: snapshot.OrderId ?? "",
+            OrderUpdateId: snapshot.OrderUpdateId,
             VehicleShapeId: meta?.VehicleShapeId ?? 1,
             NavigationTechnologyId: meta?.NavigationTechnologyId ?? 1,
             MapMappings: meta?.MapMappings
                 .Select(mapping => new AgvMapMappingDto(mapping.SourceMapId, mapping.TargetMapId))
                 .ToList(),
-            ActiveNotification: agv.ActiveNotification is { } notification
+            ActiveNotification: snapshot.ActiveNotification is { } notification
                 ? new ScreenNotificationDto(notification.Type, notification.Message, notification.ExpiresAtUtc)
                 : null,
-            HoldActions: agv.IsHoldingActions,
-            OrderEchoDelaySeconds: agv is VirtualAgv concrete ? concrete.OrderEchoDelaySeconds : 0,
-            Motion: new MotionConfigDto(motion.MaxSpeed, motion.Acceleration, motion.Deceleration),
-            Actions: new ActionsConfigDto(actions.LiftDurationMs, actions.LowerDurationMs, actions.GenericActionDurationMs, actions.LoadStateDelayMs),
+            HoldActions: snapshot.IsHoldingActions,
+            OrderEchoDelaySeconds: snapshot.OrderEchoDelaySeconds,
+            Motion: new MotionConfigDto(snapshot.MaxSpeed, snapshot.Acceleration, snapshot.Deceleration),
+            Actions: new ActionsConfigDto(snapshot.LiftDurationMs, snapshot.LowerDurationMs, snapshot.GenericActionDurationMs, snapshot.LoadStateDelayMs),
             Battery: new BatteryConfigDto(
                 fullChargeHours,
                 fullChargeHours > 0 ? 100.0 / (fullChargeHours * 60.0) : 0,
@@ -602,19 +599,18 @@ public class SimulatorService
         foreach (var (agvId, agv) in _fleet)
         {
             if (agvId.Equals(selfId, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!agv.IsRunning) continue;
+            var other = agv.GetSnapshot();
+            if (!other.IsRunning) continue;
 
-            var pos = agv.CurrentState.AgvPosition;
-            if (pos == null) continue;
-            var otherMap = pos.MapId ?? "";
+            var otherMap = other.MapId ?? "";
             if (!string.IsNullOrWhiteSpace(mapId) &&
                 !otherMap.Equals(mapId, StringComparison.OrdinalIgnoreCase)) continue;
 
-            var distToNext = Math.Sqrt((pos.X - nextX) * (pos.X - nextX) + (pos.Y - nextY) * (pos.Y - nextY));
+            var distToNext = Math.Sqrt((other.X - nextX) * (other.X - nextX) + (other.Y - nextY) * (other.Y - nextY));
             if (distToNext < MinSeparationMeters) return agvId;
 
-            var toOtherX = pos.X - currentX;
-            var toOtherY = pos.Y - currentY;
+            var toOtherX = other.X - currentX;
+            var toOtherY = other.Y - currentY;
             var distToCurrent = Math.Sqrt(toOtherX * toOtherX + toOtherY * toOtherY);
             if (distToCurrent < 1e-6) return agvId;
 
@@ -627,13 +623,15 @@ public class SimulatorService
 
     private static string GenerateMac(string serial)
     {
-        var hash = serial.GetHashCode();
-        return $"02:{(hash >> 16 & 0xFF):X2}:{(hash >> 8 & 0xFF):X2}:{(hash & 0xFF):X2}:00:01";
+        // Deterministic giữa các process (GetHashCode bị randomize mỗi lần chạy).
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(serial));
+        return $"02:{hash[0]:X2}:{hash[1]:X2}:{hash[2]:X2}:{hash[3]:X2}:00:01";
     }
 
 
     private async Task SaveFleetAsync()
     {
+        if (_isRestoring) return;
         try
         {
             var configs = _fleet.Select(kv =>
@@ -689,6 +687,20 @@ public class SimulatorService
         var savedAgvs = await _persistence.LoadAsync();
         if (savedAgvs.Count == 0) return;
 
+        _isRestoring = true;
+        try
+        {
+            await RestoreSavedAgvsAsync(savedAgvs);
+        }
+        finally
+        {
+            _isRestoring = false;
+        }
+        _ = SaveFleetAsync();
+    }
+
+    private async Task RestoreSavedAgvsAsync(List<SavedAgvConfig> savedAgvs)
+    {
         foreach (var saved in savedAgvs)
         {
             try

@@ -106,7 +106,7 @@ public partial class VirtualAgv
                 if (order != null)
                 {
                     var ignoredManual = IsManualOperatingMode();
-                    var safetyActionSummary = string.Join(", ", order.Nodes
+                    var safetyActionSummary = string.Join(", ", (order.Nodes ?? [])
                         .SelectMany(node => node.Actions ?? [])
                         .Where(action => string.Equals(action.ActionType, AcsNodeActionType.DisableSafetyFront, StringComparison.OrdinalIgnoreCase) ||
                                          string.Equals(action.ActionType, AcsNodeActionType.DisableSafetyRear, StringComparison.OrdinalIgnoreCase))
@@ -137,11 +137,9 @@ public partial class VirtualAgv
                         _logger.LogInformation(
                             "AGV {SerialNumber} delaying order {OrderId} echo by {Delay:F1}s (network stall simulation)",
                             _config.SerialNumber, order.OrderId, echoDelaySec);
-                        try
-                        {
-                            await Task.Delay(TimeSpan.FromSeconds(echoDelaySec));
-                        }
-                        catch (OperationCanceledException) { return; }
+                        // Không await trong MQTT callback để cancel/pause không bị chặn theo.
+                        _ = DelayAndEnqueueOrderAsync(order, echoDelaySec);
+                        return;
                     }
 
                     // A base order replacement must interrupt a running action before the actor
@@ -217,7 +215,7 @@ public partial class VirtualAgv
 
                     if (hasCancelOrder)
                     {
-                        _actionCts?.Cancel();
+                        SafeCancelActionToken();
                     }
 
                     // Atomic pause request only — actor path owns movement/state/velocity mutations.
@@ -313,6 +311,23 @@ public partial class VirtualAgv
         }
     }
 
+    private async Task DelayAndEnqueueOrderAsync(Vda5050Order order, double delaySeconds)
+    {
+        try
+        {
+            var token = _loopCts?.Token ?? CancellationToken.None;
+            await Task.Delay(TimeSpan.FromSeconds(delaySeconds), token);
+            if (!_isRunning) return;
+            CancelActionForIncomingOrderIfReplacing(order);
+            await _commandChannel.Writer.WriteAsync(new ProcessOrderCmd(order), token);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "{Serial} could not enqueue delayed order {OrderId}", _config.SerialNumber, order.OrderId);
+        }
+    }
+
     private void CancelActionForIncomingOrderIfReplacing(Vda5050Order incomingOrder)
     {
         var activeOrder = _currentOrder;
@@ -322,8 +337,14 @@ public partial class VirtualAgv
 
         if (isNewBaseOrder)
         {
-            _actionCts?.Cancel();
+            SafeCancelActionToken();
         }
+    }
+
+    private void SafeCancelActionToken()
+    {
+        try { _actionCts?.Cancel(); }
+        catch (ObjectDisposedException) { }
     }
 
     private static bool PayloadUsesLegacyInstantActionsProperty(string payload)
