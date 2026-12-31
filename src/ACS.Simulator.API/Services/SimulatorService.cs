@@ -72,18 +72,6 @@ public class SimulatorService
         }
     }
 
-    /// <summary>Node + edge graph đã load cho Live Map read-only.</summary>
-    public SimMapGraphDto? GetMapGraph(string mapId)
-    {
-        lock (_mapGraphLock)
-        {
-            if (!_knownMapGraphs.TryGetValue(mapId, out var graph)) return null;
-            var nodes = graph.Nodes.Values.ToList();
-            var edges = graph.Adjacency.Values.SelectMany(list => list).ToList();
-            return new SimMapGraphDto(graph.MapId, graph.MapName, nodes, edges);
-        }
-    }
-
     public async Task<AgvSummaryDto?> CreateAgvAsync(CreateAgvRequest req)
     {
         await _lock.WaitAsync();

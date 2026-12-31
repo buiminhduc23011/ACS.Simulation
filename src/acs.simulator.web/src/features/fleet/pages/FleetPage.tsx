@@ -131,13 +131,10 @@ export const FleetPage: React.FC = () => {
     setHeaderLeft(
       <Flex align="center" gap={10} style={{ minWidth: 0 }}>
         <Text strong style={{ fontSize: 15, whiteSpace: 'nowrap' }}>Fleet Management</Text>
-        <StatusBadge variant="info" text={`${stats.online}/${stats.total} online`} />
-        <StatusBadge variant="neutral" text={`${stats.driving} driving`} dot={false} />
-        {stats.errors > 0 && <StatusBadge variant="error" text={`${stats.errors} errors`} />}
       </Flex>,
     );
     return () => setHeaderLeft(null);
-  }, [setHeaderLeft, stats.online, stats.total, stats.driving, stats.errors]);
+  }, [setHeaderLeft]);
 
   useEffect(() => {
     setHeaderRight(

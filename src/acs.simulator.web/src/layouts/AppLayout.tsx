@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Layout, Menu, Badge, Typography, Flex, Button, Tooltip } from 'antd';
+import { Layout, Menu, Typography, Flex, Button, Tooltip } from 'antd';
 import { Link, useLocation } from 'react-router-dom';
 import {
   DashboardOutlined,
@@ -10,9 +10,7 @@ import {
   BulbOutlined,
   BulbFilled,
   SyncOutlined,
-  EnvironmentOutlined,
 } from '@ant-design/icons';
-import { useShallow } from 'zustand/react/shallow';
 import { useFleetStore } from '../store/fleetStore';
 import { useLayoutStore } from '../store/layoutStore';
 import { useSimulatorSignalR } from '../infrastructure/signalr/useSimulatorSignalR';
@@ -27,7 +25,6 @@ const MENU_ITEMS = [
   { key: '/', icon: <DashboardOutlined />, label: 'Dashboard' },
   { key: '/fleet', icon: <RobotOutlined />, label: 'Fleet' },
   { key: '/pump', icon: <SyncOutlined />, label: 'Pump' },
-  { key: '/map', icon: <EnvironmentOutlined />, label: 'Live Map' },
   { key: '/settings', icon: <SettingOutlined />, label: 'Settings' },
 ];
 
@@ -38,9 +35,6 @@ export const AppLayout: React.FC<Props> = ({ children }) => {
   const [collapsed, setCollapsed] = useState(false);
   const setFleet = useFleetStore((s) => s.setFleet);
   const addEvent = useFleetStore((s) => s.addEvent);
-  const agvs = useFleetStore(useShallow((s) => Object.values(s.agvs)));
-  const errorCount = agvs.filter((a) => a.status === 'ERROR').length;
-  const onlineCount = agvs.filter((a) => a.isConnected).length;
   const headerLeft = useLayoutStore((s) => s.headerLeft);
   const headerRight = useLayoutStore((s) => s.headerRight);
   const { isDarkMode, toggleTheme } = useTheme();
@@ -86,9 +80,7 @@ export const AppLayout: React.FC<Props> = ({ children }) => {
             style={{ background: 'transparent', borderRight: 0, padding: '0 8px' }}
             items={MENU_ITEMS.map((item) => ({
               key: item.key,
-              icon: item.key === '/fleet' && errorCount > 0
-                ? <Badge count={errorCount} size="small" offset={[4, 0]}>{item.icon}</Badge>
-                : item.icon,
+              icon: item.icon,
               label: <Link to={item.key}>{item.label}</Link>,
             }))}
           />
@@ -126,20 +118,7 @@ export const AppLayout: React.FC<Props> = ({ children }) => {
               onClick={() => setCollapsed(!collapsed)}
               style={{ color: 'var(--text-tertiary)' }}
             />
-            {headerLeft || (
-              <Flex align="center" gap={8}>
-                <span className="status-badge info" style={{ textTransform: 'none' }}>
-                  <span className="status-badge-dot" />
-                  {onlineCount}/{agvs.length} online
-                </span>
-                {errorCount > 0 && (
-                  <span className="status-badge error" style={{ textTransform: 'none' }}>
-                    <span className="status-badge-dot" />
-                    {errorCount} error{errorCount !== 1 ? 's' : ''}
-                  </span>
-                )}
-              </Flex>
-            )}
+            {headerLeft}
           </Flex>
           <Flex align="center" gap={8} wrap="wrap" justify="flex-end" style={{ minWidth: 0 }}>
             {headerRight}

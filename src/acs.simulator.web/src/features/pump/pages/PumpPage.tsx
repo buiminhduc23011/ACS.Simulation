@@ -55,16 +55,12 @@ export const PumpPage: React.FC = () => {
     setHeaderLeft(
       <Flex align="center" gap={10} style={{ minWidth: 0 }}>
         <Text strong style={{ fontSize: 15, whiteSpace: 'nowrap' }}>Workflow Pump</Text>
-        <StatusBadge variant="info" text={`${runningCount}/${targetRunning} running`} />
         <StatusBadge variant="neutral" text={`${wfCount} workflows`} dot={false} />
         <StatusBadge variant="neutral" text={`${totalStarts} starts`} dot={false} />
-        {acsReachable && (
-          <StatusBadge variant="success" text={`ACS online${acsVersion ? ` · v${acsVersion}` : ''}`} />
-        )}
       </Flex>,
     );
     return () => setHeaderLeft(null);
-  }, [setHeaderLeft, runningCount, targetRunning, wfCount, totalStarts, acsReachable, acsVersion]);
+  }, [setHeaderLeft, wfCount, totalStarts]);
 
   useEffect(() => {
     setHeaderRight(

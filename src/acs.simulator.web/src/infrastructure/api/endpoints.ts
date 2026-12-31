@@ -59,8 +59,6 @@ export const ENDPOINTS = {
   maps: {
     list: `${BASE}/maps`,
     nodes: (mapId: string) => `${BASE}/maps/${encodeURIComponent(mapId)}/nodes`,
-    graph: (mapId: string) => `${BASE}/maps/${encodeURIComponent(mapId)}/graph`,
-    reload: `${BASE}/maps/reload`,
   },
   // Error Templates
   errorTemplates: `${BASE}/error-templates`,

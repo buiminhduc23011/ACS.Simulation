@@ -68,6 +68,15 @@ try
     app.UseCors("AllowAll");
     app.UseSwagger();
     app.UseSwaggerUI(c => c.SwaggerEndpoint("/swagger/v1/swagger.json", "ACS Simulator API v1"));
+    // index.html luôn no-cache để sau deploy browser lấy asset hash mới, tránh chunk cũ 404.
+    app.Use(async (ctx, next) =>
+    {
+        if (ctx.Request.Path == "/" || ctx.Request.Path.Equals("/index.html", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+        }
+        await next();
+    });
     app.UseDefaultFiles();
     app.UseStaticFiles();
 

@@ -63,7 +63,6 @@ public record MqttConfigDto(string Host, int Port);
 public record AcsApiConfigDto(string BaseUrl);
 
 public record SimMapInfoDto(string MapId, string MapName, int NodeCount, int EdgeCount);
-public record SimMapGraphDto(string MapId, string MapName, List<ACS.Simulator.API.Core.Models.SimNodeDto> Nodes, List<ACS.Simulator.API.Core.Models.SimEdgeDto> Edges);
 
 // Response DTOs
 

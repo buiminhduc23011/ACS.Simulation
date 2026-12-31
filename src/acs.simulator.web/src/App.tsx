@@ -10,7 +10,6 @@ const FleetPage = lazy(() => import('./features/fleet/pages/FleetPage').then((m)
 const AgvControlPage = lazy(() => import('./features/fleet/pages/AgvControlPage').then((m) => ({ default: m.AgvControlPage })));
 const PumpPage = lazy(() => import('./features/pump/pages/PumpPage').then((m) => ({ default: m.PumpPage })));
 const SettingsPage = lazy(() => import('./features/settings/pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
-const LiveMapPage = lazy(() => import('./features/maps/pages/LiveMapPage').then((m) => ({ default: m.LiveMapPage })));
 
 const loader = (
   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '60vh' }}>
@@ -87,7 +86,6 @@ export const App: React.FC = () => {
                 <Route path="/fleet" element={<FleetPage />} />
                 <Route path="/fleet/:id/control" element={<AgvControlPage />} />
                 <Route path="/pump" element={<PumpPage />} />
-                <Route path="/map" element={<LiveMapPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>

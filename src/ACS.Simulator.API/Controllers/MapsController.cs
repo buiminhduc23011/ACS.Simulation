@@ -10,12 +10,7 @@ namespace ACS.Simulator.API.Controllers;
 public class MapsController : ControllerBase
 {
     private readonly SimulatorService _sim;
-    private readonly SimulatorMapGraphLoaderService _mapLoader;
-    public MapsController(SimulatorService sim, SimulatorMapGraphLoaderService mapLoader)
-    {
-        _sim = sim;
-        _mapLoader = mapLoader;
-    }
+    public MapsController(SimulatorService sim) => _sim = sim;
 
     /// <summary>Danh sách map graph sim đã load từ ACS.</summary>
     [HttpGet]
@@ -30,25 +25,4 @@ public class MapsController : ControllerBase
         return Ok(nodes);
     }
 
-    /// <summary>Node + edge graph của map đã load (Live Map read-only).</summary>
-    [HttpGet("{mapId}/graph")]
-    public ActionResult<SimMapGraphDto> GetGraph(string mapId)
-    {
-        var graph = _sim.GetMapGraph(mapId);
-        if (graph == null) return NotFound();
-        return Ok(graph);
-    }
-
-    /// <summary>Reload map graph từ ACS base URL hiện tại (dùng cho nút Reload maps).</summary>
-    [HttpPost("reload")]
-    public async Task<IActionResult> ReloadMaps(CancellationToken cancellationToken)
-    {
-        var result = await _mapLoader.ReloadAsync(cancellationToken);
-        return Ok(new
-        {
-            loaded = result.Loaded,
-            error = result.Error,
-            maps = _sim.GetKnownMaps()
-        });
-    }
 }
