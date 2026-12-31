@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Modal, Upload, Alert, Table, Button, Typography, Space, Progress } from 'antd';
+import { Modal, Upload, Table, Button, Typography, Space, Progress } from 'antd';
 import { InboxOutlined, DownloadOutlined } from '@ant-design/icons';
 import type { ICreateAgvRequest } from '../../../types/agv';
 import { downloadFleetCsvTemplate, parseAgvCsv } from '../../../shared/utils/csv';
@@ -93,27 +93,23 @@ export const ImportAgvModal: React.FC<Props> = ({ open, onClose, onImport }) => 
         </Button>
 
         {summary && (
-          <Alert
-            type={summary.failed.length === 0 ? 'success' : 'warning'}
-            showIcon
-            message={`Imported ${summary.created} AGV(s)` + (summary.failed.length ? `, ${summary.failed.length} failed` : '')}
-            description={summary.failed.length > 0 && (
-              <Text style={{ fontSize: 12 }}>{summary.failed.map((f) => `${f.serial}: ${f.message}`).join(' · ')}</Text>
+          <div>
+            <Text strong style={{ fontSize: 12 }}>
+              Imported {summary.created} AGV(s){summary.failed.length ? `, ${summary.failed.length} failed` : ''}
+            </Text>
+            {summary.failed.length > 0 && (
+              <div><Text type="danger" style={{ fontSize: 12 }}>{summary.failed.map((f) => `${f.serial}: ${f.message}`).join(' · ')}</Text></div>
             )}
-          />
+          </div>
         )}
 
         {parseErrors.length > 0 && (
-          <Alert
-            type="error"
-            showIcon
-            message={`${parseErrors.length} row(s) have errors`}
-            description={
-              <div style={{ maxHeight: 120, overflowY: 'auto' }}>
-                {parseErrors.map((e, i) => <div key={i}><Text style={{ fontSize: 12 }}>Row {e.row}: {e.message}</Text></div>)}
-              </div>
-            }
-          />
+          <div>
+            <Text strong style={{ fontSize: 12 }}>{parseErrors.length} row(s) have errors</Text>
+            <div style={{ maxHeight: 120, overflowY: 'auto' }}>
+              {parseErrors.map((e, i) => <div key={i}><Text type="danger" style={{ fontSize: 12 }}>Row {e.row}: {e.message}</Text></div>)}
+            </div>
+          </div>
         )}
 
         {fileName && !summary && (

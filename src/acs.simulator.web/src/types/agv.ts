@@ -41,6 +41,21 @@ export interface ISimAgv {
   motion?: IMotionConfig;
   actions?: IActionsConfig;
   battery?: IBatteryConfig;
+  currentNodeId?: string;
+  currentNodeSequenceId?: number;
+  currentActionId?: string | null;
+  currentActionType?: string | null;
+  currentActionStatus?: string | null;
+  stateUpdatedAtUtc?: string | null;
+  paused?: boolean;
+  lastNodeId?: string;
+}
+
+export interface ISimMapGraph {
+  mapId: string;
+  mapName: string;
+  nodes: ISimMapNode[];
+  edges: { id: number; edgeId: string; startNodeId: string; endNodeId: string; length?: number; maxSpeed?: number }[];
 }
 
 export interface IMotionConfig {

@@ -10,6 +10,7 @@ import {
   BulbOutlined,
   BulbFilled,
   SyncOutlined,
+  EnvironmentOutlined,
 } from '@ant-design/icons';
 import { useShallow } from 'zustand/react/shallow';
 import { useFleetStore } from '../store/fleetStore';
@@ -26,6 +27,7 @@ const MENU_ITEMS = [
   { key: '/', icon: <DashboardOutlined />, label: 'Dashboard' },
   { key: '/fleet', icon: <RobotOutlined />, label: 'Fleet' },
   { key: '/pump', icon: <SyncOutlined />, label: 'Pump' },
+  { key: '/map', icon: <EnvironmentOutlined />, label: 'Live Map' },
   { key: '/settings', icon: <SettingOutlined />, label: 'Settings' },
 ];
 
@@ -51,7 +53,7 @@ export const AppLayout: React.FC<Props> = ({ children }) => {
   const selectedKey = location.pathname.startsWith('/fleet') ? '/fleet' : location.pathname;
 
   return (
-    <Layout style={{ minHeight: '100vh' }}>
+    <Layout style={{ height: '100vh', overflow: 'hidden' }}>
       <Sider
         collapsible
         collapsed={collapsed}
@@ -99,10 +101,10 @@ export const AppLayout: React.FC<Props> = ({ children }) => {
         </div>
       </Sider>
 
-      <Layout style={{ background: 'var(--bg-layout)' }}>
+      <Layout style={{ background: 'var(--bg-layout)', height: '100vh', minHeight: 0 }}>
         <Header style={{
           background: 'var(--bg-container)',
-          padding: '0 20px',
+          padding: '6px 16px',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -110,8 +112,12 @@ export const AppLayout: React.FC<Props> = ({ children }) => {
           position: 'sticky',
           top: 0,
           zIndex: 100,
-          height: 56,
+          height: 'auto',
+          minHeight: 56,
+          flexWrap: 'wrap',
+          gap: 8,
           lineHeight: 'normal',
+          flexShrink: 0,
         }}>
           <Flex align="center" gap={12} style={{ flex: 1, minWidth: 0 }}>
             <Button
@@ -135,7 +141,7 @@ export const AppLayout: React.FC<Props> = ({ children }) => {
               </Flex>
             )}
           </Flex>
-          <Flex align="center" gap={8}>
+          <Flex align="center" gap={8} wrap="wrap" justify="flex-end" style={{ minWidth: 0 }}>
             {headerRight}
             <Tooltip title={isDarkMode ? 'Switch to light mode' : 'Switch to dark mode'}>
               <Button
@@ -149,7 +155,7 @@ export const AppLayout: React.FC<Props> = ({ children }) => {
         </Header>
 
         <SystemStatusStrip />
-        <Content style={{ padding: '16px 20px 24px', overflow: 'auto', height: 'calc(100vh - 56px - 36px)', boxSizing: 'border-box' }}>
+        <Content style={{ padding: '16px 20px 24px', overflow: 'auto', flex: 1, minHeight: 0, boxSizing: 'border-box' }}>
           <ErrorBoundary key={location.pathname}>{children}</ErrorBoundary>
         </Content>
       </Layout>

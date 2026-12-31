@@ -90,6 +90,13 @@ function isAgvEqual(a: ISimAgv, b: ISimAgv): boolean {
     a.operatingMode === b.operatingMode &&
     a.orderId === b.orderId &&
     a.orderUpdateId === b.orderUpdateId &&
+    a.currentNodeId === b.currentNodeId &&
+    a.currentActionId === b.currentActionId &&
+    a.currentActionStatus === b.currentActionStatus &&
+    a.stateUpdatedAtUtc === b.stateUpdatedAtUtc &&
+    a.paused === b.paused &&
+    a.lastNodeId === b.lastNodeId &&
+    a.errors?.length === b.errors?.length &&
     a.vehicleShapeId === b.vehicleShapeId &&
     a.navigationTechnologyId === b.navigationTechnologyId &&
     a.motion?.maxSpeed === b.motion?.maxSpeed &&

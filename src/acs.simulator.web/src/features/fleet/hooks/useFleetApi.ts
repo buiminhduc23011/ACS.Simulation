@@ -49,13 +49,13 @@ export function useFleetApi() {
 
   const setBatteryConfig = useCallback(async (id: string, fullChargeHours: number) => {
     await controlApi.setBatteryConfig(id, fullChargeHours);
-    message.success(`AGV ${id} sạc đầy sau ${fullChargeHours}h`);
+    message.success(`AGV ${id} full charge time set to ${fullChargeHours}h`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const setBatteryDrainConfig = useCallback(async (id: string, continuousOperatingHours: number) => {
     await controlApi.setBatteryDrainConfig(id, continuousOperatingHours);
-    message.success(`AGV ${id} chạy liên tục ${continuousOperatingHours}h thì hết pin`);
+    message.success(`AGV ${id} continuous runtime set to ${continuousOperatingHours}h`);
     await fetchFleet();
   }, [fetchFleet]);
 
@@ -134,7 +134,7 @@ export function useFleetApi() {
 
   const setOrderEchoDelay = useCallback(async (id: string, delaySeconds: number) => {
     await controlApi.setOrderEchoDelay(id, delaySeconds);
-    message.success(delaySeconds > 0 ? `AGV ${id} nghẽn mạng ${delaySeconds}s` : `AGV ${id} tắt giả lập nghẽn`);
+    message.success(delaySeconds > 0 ? `AGV ${id} order echo delayed by ${delaySeconds}s` : `AGV ${id} order echo delay disabled`);
     await fetchFleet();
   }, [fetchFleet]);
 
@@ -187,25 +187,25 @@ export function useFleetApi() {
 
   const applyMotionToMany = useCallback(async (ids: string[] | undefined, maxSpeed: number, acceleration: number, deceleration: number) => {
     const res = await fleetApi.applyMotion(ids, maxSpeed, acceleration, deceleration);
-    message.success(`Motion áp cho ${res.updated}/${res.total} AGV`);
+    message.success(`Motion applied to ${res.updated}/${res.total} AGVs`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const applyActionsToMany = useCallback(async (ids: string[] | undefined, liftDurationMs: number, lowerDurationMs: number, genericActionDurationMs: number, loadStateDelayMs: number) => {
     const res = await fleetApi.applyActions(ids, liftDurationMs, lowerDurationMs, genericActionDurationMs, loadStateDelayMs);
-    message.success(`Actions áp cho ${res.updated}/${res.total} AGV`);
+    message.success(`Action durations applied to ${res.updated}/${res.total} AGVs`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const applyBatteryConfigToMany = useCallback(async (ids: string[] | undefined, fullChargeHours: number) => {
     const res = await fleetApi.applyBatteryConfig(ids, fullChargeHours);
-    message.success(`Sạc đầy ${fullChargeHours}h áp cho ${res.updated}/${res.total} AGV`);
+    message.success(`Full charge ${fullChargeHours}h applied to ${res.updated}/${res.total} AGVs`);
     await fetchFleet();
   }, [fetchFleet]);
 
   const applyBatteryDrainToMany = useCallback(async (ids: string[] | undefined, continuousOperatingHours: number) => {
     const res = await fleetApi.applyBatteryDrain(ids, continuousOperatingHours);
-    message.success(`Chạy liên tục ${continuousOperatingHours}h áp cho ${res.updated}/${res.total} AGV`);
+    message.success(`Continuous runtime ${continuousOperatingHours}h applied to ${res.updated}/${res.total} AGVs`);
     await fetchFleet();
   }, [fetchFleet]);
 

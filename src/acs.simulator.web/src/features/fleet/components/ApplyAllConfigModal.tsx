@@ -49,16 +49,17 @@ export const ApplyAllConfigModal: React.FC<Props> = ({ open, targetCount, hasSel
 
   return (
     <Modal
-      title={`Apply config ${hasSelection ? 'cho selection / toàn fleet' : 'cho toàn fleet'}`}
+      title={`Apply config ${hasSelection ? 'to selection / whole fleet' : 'to whole fleet'}`}
       open={open}
       onCancel={onClose}
       width={560}
       footer={null}
-      destroyOnClose={false}
+      destroyOnHidden={false}
     >
       <Text type="secondary" style={{ fontSize: 12 }}>
-        Tick nhóm nào thì áp nhóm đó. Tuyến tính pin: tốc độ nạp = 100 / (giờ * 60) %/phút; tốc độ xả khi chạy = 100 / (giờ chạy * 60) %/phút.
-        {hasSelection ? ` Đang chọn ${targetCount} AGV.` : ' Chưa chọn AGV nào — sẽ áp toàn fleet.'}
+        Only checked groups are applied. Linear battery model: charge rate = 100 / (hours * 60) %/min;
+        driving drain rate = 100 / (runtime hours * 60) %/min.
+        {hasSelection ? ` Selected: ${targetCount} AGV(s).` : ' No AGV selected — applies to the whole fleet.'}
       </Text>
       <Form
         form={form}
@@ -72,24 +73,24 @@ export const ApplyAllConfigModal: React.FC<Props> = ({ open, targetCount, hasSel
         }}
       >
         <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
-          <Text strong>Tốc độ / gia tốc</Text>
+          <Text strong>Speed / acceleration</Text>
           <Switch size="small" checked={applyMotion} onChange={setApplyMotion} />
         </Space>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', columnGap: 12, opacity: applyMotion ? 1 : 0.4, pointerEvents: applyMotion ? 'auto' : 'none' }}>
-          <Form.Item name="maxSpeed" label="Tốc max (m/s)" rules={[{ required: applyMotion }]}>
+          <Form.Item name="maxSpeed" label="Max speed (m/s)" rules={[{ required: applyMotion }]}>
             <InputNumber min={0.05} max={10} step={0.1} precision={2} style={{ width: '100%' }} />
           </Form.Item>
-          <Form.Item name="acceleration" label="Gia tốc tăng (m/s²)" rules={[{ required: applyMotion }]}>
+          <Form.Item name="acceleration" label="Accel (m/s²)" rules={[{ required: applyMotion }]}>
             <InputNumber min={0.05} max={10} step={0.1} precision={2} style={{ width: '100%' }} />
           </Form.Item>
-          <Form.Item name="deceleration" label="Gia tốc giảm (m/s²)" rules={[{ required: applyMotion }]}>
+          <Form.Item name="deceleration" label="Decel (m/s²)" rules={[{ required: applyMotion }]}>
             <InputNumber min={0.05} max={10} step={0.1} precision={2} style={{ width: '100%' }} />
           </Form.Item>
         </div>
 
         <Divider style={{ margin: '8px 0' }} />
         <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
-          <Text strong>Thời gian trao / nhận hàng (PICK/DROP)</Text>
+          <Text strong>Load handling durations (PICK/DROP)</Text>
           <Switch size="small" checked={applyActions} onChange={setApplyActions} />
         </Space>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 12, opacity: applyActions ? 1 : 0.4, pointerEvents: applyActions ? 'auto' : 'none' }}>
@@ -99,51 +100,51 @@ export const ApplyAllConfigModal: React.FC<Props> = ({ open, targetCount, hasSel
           <Form.Item name="lowerDurationMs" label="DROP / LOWER (ms)" rules={[{ required: applyActions }]}>
             <InputNumber min={0} max={600000} step={100} style={{ width: '100%' }} />
           </Form.Item>
-          <Form.Item name="genericActionDurationMs" label="Action khác (ms)" rules={[{ required: applyActions }]}>
+          <Form.Item name="genericActionDurationMs" label="Generic action (ms)" rules={[{ required: applyActions }]}>
             <InputNumber min={0} max={600000} step={100} style={{ width: '100%' }} />
           </Form.Item>
-          <Form.Item name="loadStateDelayMs" label="Delay cập nhật load (ms)" rules={[{ required: applyActions }]}>
+          <Form.Item name="loadStateDelayMs" label="Load update delay (ms)" rules={[{ required: applyActions }]}>
             <InputNumber min={0} max={60000} step={50} style={{ width: '100%' }} />
           </Form.Item>
         </div>
 
         <Divider style={{ margin: '8px 0' }} />
         <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
-          <Text strong>Thời gian sạc đầy 0→100%</Text>
+          <Text strong>Full charge time 0→100%</Text>
           <Switch size="small" checked={applyBattery} onChange={setApplyBattery} />
         </Space>
         <div style={{ opacity: applyBattery ? 1 : 0.4, pointerEvents: applyBattery ? 'auto' : 'none' }}>
           <Form.Item
             name="fullChargeHours"
-            label="Sạc đầy (giờ, float vd 5.6)"
+            label="Full charge (hours, e.g. 5.6)"
             rules={[{ required: applyBattery }]}
-            extra={<Text type="secondary" style={{ fontSize: 11 }}>vd 5.6h → nạp tuyến tính ≈ 0.298%/phút</Text>}
+            extra={<Text type="secondary" style={{ fontSize: 11 }}>e.g. 5.6h → linear charge ≈ 0.298%/min</Text>}
           >
-            <InputNumber min={0.01} max={1000} step={0.1} precision={2} style={{ width: '100%' }} addonAfter="giờ" />
+            <InputNumber min={0.01} max={1000} step={0.1} precision={2} style={{ width: '100%' }} />
           </Form.Item>
         </div>
 
         <Divider style={{ margin: '8px 0' }} />
         <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
-          <Text strong>Thời gian chạy liên tục 100→0%</Text>
+          <Text strong>Continuous runtime 100→0%</Text>
           <Switch size="small" checked={applyBatteryDrain} onChange={setApplyBatteryDrain} />
         </Space>
         <div style={{ opacity: applyBatteryDrain ? 1 : 0.4, pointerEvents: applyBatteryDrain ? 'auto' : 'none' }}>
           <Form.Item
             name="continuousOperatingHours"
-            label="Chạy liên tục (giờ, float vd 8)"
+            label="Continuous runtime (hours, e.g. 8)"
             rules={[{ required: applyBatteryDrain }]}
-            extra={<Text type="secondary" style={{ fontSize: 11 }}>vd 8h → xả khi chạy ≈ 0.208%/phút</Text>}
+            extra={<Text type="secondary" style={{ fontSize: 11 }}>e.g. 8h → driving drain ≈ 0.208%/min</Text>}
           >
-            <InputNumber min={0.01} max={1000} step={0.5} precision={2} style={{ width: '100%' }} addonAfter="giờ" />
+            <InputNumber min={0.01} max={1000} step={0.5} precision={2} style={{ width: '100%' }} />
           </Form.Item>
         </div>
 
         <Space style={{ width: '100%', justifyContent: 'flex-end', marginTop: 8 }}>
-          <Button onClick={onClose}>Hủy</Button>
+          <Button onClick={onClose}>Cancel</Button>
           {hasSelection && (
             <Button onClick={() => void handleOk('selected')} loading={loading}>
-              {`Áp cho ${targetCount} đã chọn`}
+              {`Apply to selected (${targetCount})`}
             </Button>
           )}
           <Button
@@ -151,7 +152,7 @@ export const ApplyAllConfigModal: React.FC<Props> = ({ open, targetCount, hasSel
             onClick={() => void handleOk('all')}
             loading={loading}
           >
-            Áp toàn fleet
+            Apply to whole fleet
           </Button>
         </Space>
       </Form>

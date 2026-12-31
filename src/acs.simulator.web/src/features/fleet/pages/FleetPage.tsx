@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Button, Space, Popconfirm, Typography, Tooltip, Table, Input, Select,
-  Switch, Dropdown, Modal, Progress, Flex,
+  Switch, Dropdown, Modal, Progress, Flex, message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -23,6 +23,7 @@ import { CreateAgvModal } from '../components/CreateAgvModal';
 import { BulkCreateModal } from '../components/BulkCreateModal';
 import { ImportAgvModal } from '../components/ImportAgvModal';
 import { ApplyAllConfigModal, type ApplyAllValues } from '../components/ApplyAllConfigModal';
+import { getApiErrorMessage } from '../../../infrastructure/api/errors';
 
 const { Text } = Typography;
 
@@ -69,7 +70,13 @@ export const FleetPage: React.FC = () => {
 
   const runBulk = React.useCallback(async (key: string, fn: () => Promise<void>) => {
     setBusy(key);
-    try { await fn(); } finally { setBusy(null); }
+    try {
+      await fn();
+    } catch (err) {
+      message.error(getApiErrorMessage(err, 'Fleet action failed'));
+    } finally {
+      setBusy(null);
+    }
   }, []);
 
   const mapOptions = useMemo(
@@ -145,19 +152,19 @@ export const FleetPage: React.FC = () => {
         >
           <Button size="small" danger icon={<StopOutlined />} loading={busy === 'stopAll'}>Stop All</Button>
         </Popconfirm>
-        <Tooltip title="Nâng hàng toàn bộ AGV (pick load)">
+        <Tooltip title="Lift load on all AGVs">
           <Button size="small" icon={<VerticalAlignTopOutlined />} loading={busy === 'liftAll'}
             onClick={() => runBulk('liftAll', () => liftMany())}>
             Lift All
           </Button>
         </Tooltip>
-        <Tooltip title="Bơm đầy pin toàn bộ AGV (100%)">
+        <Tooltip title="Set all AGV batteries to 100%">
           <Button size="small" icon={<PercentageOutlined />} loading={busy === 'batteryAll'}
             onClick={() => runBulk('batteryAll', () => refillBatteryMany())}>
             Refill Battery
           </Button>
         </Tooltip>
-        <Tooltip title="Áp tốc độ / thời gian PICK-DROP / thời gian sạc / thời gian chạy cho nhiều AGV">
+        <Tooltip title="Apply speed / action duration / battery settings to multiple AGVs">
           <Button size="small" icon={<SettingOutlined />} onClick={() => setApplyAllOpen(true)}>
             Apply All
           </Button>
@@ -207,6 +214,12 @@ export const FleetPage: React.FC = () => {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  const statsView = useMemo(() => ({
+    ...stats,
+    offline: agvs.filter((a) => !a.isConnected).length,
+    stopped: agvs.filter((a) => !a.isRunning).length,
+  }), [agvs, stats]);
 
   const columns: ColumnsType<ISimAgv> = useMemo(() => [
     {
@@ -400,7 +413,7 @@ export const FleetPage: React.FC = () => {
           <Select<StatusFilter>
             value={statusFilter}
             onChange={setStatusFilter}
-            style={{ width: 120 }}
+            style={{ width: 130 }}
             options={[
               { value: 'all', label: 'All status' },
               { value: 'online', label: 'Online' },
@@ -420,7 +433,23 @@ export const FleetPage: React.FC = () => {
             options={mapOptions}
             style={{ width: 160 }}
           />
+          <Space size={6} wrap>
+            <StatusBadge variant="success" text={`${statsView.online} online`} dot={false} />
+            {statsView.offline > 0 && <StatusBadge variant="warning" text={`${statsView.offline} offline`} dot={false} />}
+            {stats.errors > 0 && <StatusBadge variant="error" text={`${stats.errors} error${stats.errors > 1 ? 's' : ''}`} dot={false} />}
+          </Space>
+          {(searchText || statusFilter !== 'all' || mapFilter) && (
+            <Button size="small" type="text" onClick={() => { setSearchText(''); setMapFilter(undefined); setStatusFilter('all'); }}>
+              Clear filters
+            </Button>
+          )}
         </Flex>
+        {stats.errors > 0 && (
+          <Flex align="center" gap={8} className="inline-banner-row">
+            <StatusBadge variant="error" text="Error" dot={false} />
+            <Text style={{ fontSize: 12 }}>{stats.errors} AGV(s) in error state — open control page to inspect and clear errors.</Text>
+          </Flex>
+        )}
 
         {/* Batch bar khi có selection */}
         {selectedIds.length > 0 && (
@@ -479,7 +508,7 @@ export const FleetPage: React.FC = () => {
             columns={columns}
             rowKey="id"
             size="middle"
-            scroll={{ y: tableY }}
+            scroll={{ x: 1020, y: tableY }}
             rowSelection={{
               selectedRowKeys: selectedKeys,
               onChange: setSelectedKeys,
@@ -491,6 +520,7 @@ export const FleetPage: React.FC = () => {
               pageSizeOptions: ['10', '20', '50', '100'],
               showTotal: (total) => `Total: ${total} AGVs`,
             }}
+            locale={{ emptyText: agvs.length === 0 ? 'No AGVs yet — add one with Add AGV or Bulk Create' : 'No AGVs match current filters' }}
           />
         </div>
       </SectionCard>

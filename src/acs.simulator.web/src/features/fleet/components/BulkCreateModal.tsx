@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Modal, Form, Input, InputNumber, Alert, Typography } from 'antd';
+import { Modal, Form, Input, InputNumber, Typography } from 'antd';
 import type { IBulkCreateRequest, IBulkCreateResult } from '../../../types/agv';
 
 const { Text } = Typography;
@@ -45,16 +45,13 @@ export const BulkCreateModal: React.FC<Props> = ({ open, onClose, onSubmit }) =>
       confirmLoading={loading}
       onOk={handleOk}
       width={520}
-      destroyOnClose={false}
+      destroyOnHidden={false}
     >
       {result && result.failed > 0 && (
-        <Alert
-          type="warning"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message={`Created ${result.created}, failed ${result.failed}`}
-          description={<Text style={{ fontSize: 12 }}>{result.errors.join(', ')}</Text>}
-        />
+        <div style={{ marginBottom: 16 }}>
+          <Text strong style={{ fontSize: 12 }}>Created {result.created}, failed {result.failed}</Text>
+          <div><Text type="danger" style={{ fontSize: 12 }}>{result.errors.join(', ')}</Text></div>
+        </div>
       )}
       <Form
         form={form}
