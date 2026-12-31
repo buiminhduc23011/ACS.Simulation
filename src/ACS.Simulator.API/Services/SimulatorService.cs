@@ -72,6 +72,18 @@ public class SimulatorService
         }
     }
 
+    /// <summary>Node + edge graph đã load cho Live Map read-only.</summary>
+    public SimMapGraphDto? GetMapGraph(string mapId)
+    {
+        lock (_mapGraphLock)
+        {
+            if (!_knownMapGraphs.TryGetValue(mapId, out var graph)) return null;
+            var nodes = graph.Nodes.Values.ToList();
+            var edges = graph.Adjacency.Values.SelectMany(list => list).ToList();
+            return new SimMapGraphDto(graph.MapId, graph.MapName, nodes, edges);
+        }
+    }
+
     public async Task<AgvSummaryDto?> CreateAgvAsync(CreateAgvRequest req)
     {
         await _lock.WaitAsync();
@@ -239,7 +251,7 @@ public class SimulatorService
     {
         if (!_fleet.TryGetValue(id, out var agv)) return false;
         var effectiveMapId = string.IsNullOrEmpty(req.MapId)
-            ? agv.CurrentState.AgvPosition.MapId ?? ""
+            ? agv.GetSnapshot().MapId ?? ""
             : req.MapId;
         agv.SetPosition(req.X, req.Y, req.Theta, effectiveMapId);
         var newTimer = new System.Threading.Timer(_ => { _ = SaveFleetAsync(); }, null, SaveDebounceDelay, Timeout.InfiniteTimeSpan);
@@ -549,7 +561,18 @@ public class SimulatorService
                 fullChargeHours,
                 fullChargeHours > 0 ? 100.0 / (fullChargeHours * 60.0) : 0,
                 continuousOperatingHours,
-                continuousOperatingHours > 0 ? 100.0 / (continuousOperatingHours * 60.0) : 0)
+                continuousOperatingHours > 0 ? 100.0 / (continuousOperatingHours * 60.0) : 0),
+            CurrentNodeId: snapshot.CurrentNodeId,
+            CurrentNodeSequenceId: snapshot.CurrentNodeSequenceId,
+            CurrentActionId: snapshot.CurrentActionId,
+            CurrentActionType: snapshot.CurrentActionType,
+            CurrentActionStatus: snapshot.CurrentActionStatus,
+            StateUpdatedAtUtc: snapshot.StateUpdatedAtUtc,
+            Errors: snapshot.Errors
+                .Select(e => new ErrorDto(e.ErrorType, e.ErrorLevel, e.ErrorDescription))
+                .ToList(),
+            Paused: snapshot.Paused,
+            LastNodeId: snapshot.LastNodeId
         );
     }
 
@@ -637,7 +660,7 @@ public class SimulatorService
             var configs = _fleet.Select(kv =>
             {
                 var agv = kv.Value;
-                var pos = agv.CurrentState.AgvPosition;
+                var snapshot = agv.GetSnapshot();
                 _meta.TryGetValue(kv.Key, out var meta);
 
                 return new SavedAgvConfig
@@ -646,10 +669,10 @@ public class SimulatorService
                     Manufacturer = meta?.Manufacturer ?? "",
                     IpAddress = agv.IpAddress,
                     MacAddress = agv.MacAddress,
-                    PosX = pos.X,
-                    PosY = pos.Y,
-                    PosTheta = pos.Theta,
-                    MapId = !string.IsNullOrEmpty(pos.MapId) ? pos.MapId : "",
+                    PosX = snapshot.X,
+                    PosY = snapshot.Y,
+                    PosTheta = snapshot.Theta,
+                    MapId = snapshot.MapId ?? "",
                     Speed = meta?.MaxSpeed ?? 1.5,
                     MaxSpeed = meta?.MaxSpeed ?? 1.5,
                     Acceleration = meta?.Acceleration ?? 0.8,

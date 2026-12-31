@@ -100,11 +100,25 @@ public partial class VirtualAgv
         _movementBlockResolver = resolver;
     }
 
-    public void SetSpeed(double speed)         => _commandChannel.Writer.TryWrite(new SetSpeedCmd(speed));
+    public void SetSpeed(double speed)
+    {
+        if (!_isRunning) { _movementConfig.MaxSpeed = speed; RefreshSnapshot(); return; }
+        _commandChannel.Writer.TryWrite(new SetSpeedCmd(speed));
+    }
 
     /// <inheritdoc/>
     public void SetMotionConfig(double maxSpeed, double acceleration, double deceleration)
-        => _commandChannel.Writer.TryWrite(new SetMotionConfigCmd(maxSpeed, acceleration, deceleration));
+    {
+        if (!_isRunning)
+        {
+            _movementConfig.MaxSpeed = maxSpeed;
+            _movementConfig.Acceleration = acceleration;
+            _movementConfig.Deceleration = deceleration;
+            RefreshSnapshot();
+            return;
+        }
+        _commandChannel.Writer.TryWrite(new SetMotionConfigCmd(maxSpeed, acceleration, deceleration));
+    }
 
     /// <inheritdoc/>
     public (double MaxSpeed, double Acceleration, double Deceleration) GetMotionConfig()
@@ -114,7 +128,18 @@ public partial class VirtualAgv
 
     /// <inheritdoc/>
     public void SetActionsConfig(int liftDurationMs, int lowerDurationMs, int genericActionDurationMs, int loadStateDelayMs)
-        => _commandChannel.Writer.TryWrite(new SetActionsConfigCmd(liftDurationMs, lowerDurationMs, genericActionDurationMs, loadStateDelayMs));
+    {
+        if (!_isRunning)
+        {
+            _actionsConfig.LiftDurationMs = liftDurationMs;
+            _actionsConfig.LowerDurationMs = lowerDurationMs;
+            _actionsConfig.GenericActionDurationMs = genericActionDurationMs;
+            _actionsConfig.LoadStateDelayMs = loadStateDelayMs;
+            RefreshSnapshot();
+            return;
+        }
+        _commandChannel.Writer.TryWrite(new SetActionsConfigCmd(liftDurationMs, lowerDurationMs, genericActionDurationMs, loadStateDelayMs));
+    }
 
     /// <inheritdoc/>
     public (int LiftDurationMs, int LowerDurationMs, int GenericActionDurationMs, int LoadStateDelayMs) GetActionsConfig()
@@ -143,6 +168,7 @@ public partial class VirtualAgv
     private void ApplyBatteryChargeHours(double fullChargeHours)
     {
         _batteryConfig.FullChargeHours = fullChargeHours;
+        RefreshSnapshot();
     }
 
     /// <inheritdoc/>
@@ -159,6 +185,7 @@ public partial class VirtualAgv
     private void ApplyBatteryDrainHours(double continuousOperatingHours)
     {
         _batteryConfig.ContinuousOperatingHours = continuousOperatingHours;
+        RefreshSnapshot();
     }
 
     private void ApplyBatteryLevel(double level)
@@ -172,12 +199,14 @@ public partial class VirtualAgv
     {
         var normalized = NormalizeOperatingMode(mode);
 
-        if (string.Equals(_currentState.OperatingMode, normalized, StringComparison.OrdinalIgnoreCase)) return true;
+        var currentMode = _isRunning ? _snapshot?.OperatingMode ?? _currentState.OperatingMode : _currentState.OperatingMode;
+        if (string.Equals(currentMode, normalized, StringComparison.OrdinalIgnoreCase)) return true;
 
         // AGV stop: loop không chạy — ghi trực tiếp để preset mode cho lần start sau.
         if (!_isRunning)
         {
             _currentState.OperatingMode = normalized;
+            RefreshSnapshot();
             return true;
         }
 
@@ -192,7 +221,17 @@ public partial class VirtualAgv
         try { return await completion.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
         catch (TimeoutException) { return false; }
     }
-    public void ClearOrderState() => _commandChannel.Writer.TryWrite(new ClearOrderStateCmd());
+    public void ClearOrderState()
+    {
+        if (!_isRunning)
+        {
+            _currentState.OrderId = "";
+            _currentState.OrderUpdateId = 0;
+            RefreshSnapshot();
+            return;
+        }
+        _commandChannel.Writer.TryWrite(new ClearOrderStateCmd());
+    }
     public async Task LiftAsync()
     {
         if (!_isRunning) await LiftInternalAsync();
@@ -213,6 +252,8 @@ public partial class VirtualAgv
     {
         if (_holdActions == enabled) return;
         _holdActions = enabled;
+        var current = _snapshot;
+        if (current != null) _snapshot = current with { IsHoldingActions = enabled };
         _logger.LogInformation(
             "AGV {SerialNumber} action hold {State}",
             _config.SerialNumber,
@@ -223,7 +264,9 @@ public partial class VirtualAgv
     public void SetOrderEchoDelay(double delaySeconds)
     {
         var clamped = double.IsFinite(delaySeconds) ? Math.Clamp(delaySeconds, 0, MaxOrderEchoDelaySeconds) : 0;
-        _orderEchoDelaySeconds = clamped;
+        Interlocked.Exchange(ref _orderEchoDelayBits, BitConverter.DoubleToInt64Bits(clamped));
+        var current = _snapshot;
+        if (current != null) _snapshot = current with { OrderEchoDelaySeconds = clamped };
     }
 
     /// <inheritdoc/>
@@ -269,6 +312,8 @@ public partial class VirtualAgv
             var count = _currentState.Loads.Count;
             _currentState.Loads.Clear();
             _hasLoad = false;
+            _actionScheduler.Clear();
+            _pendingHardNodeActions.Clear();
             RefreshSnapshot();
             return count;
         }

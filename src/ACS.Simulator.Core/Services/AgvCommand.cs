@@ -23,6 +23,12 @@ public sealed record VisualizationTickCmd : AgvCommand
     public static readonly VisualizationTickCmd Instance = new();
 }
 
+/// <summary>Fired by action timer while scheduled actions are pending.</summary>
+public sealed record ActionTickCmd : AgvCommand
+{
+    public static readonly ActionTickCmd Instance = new();
+}
+
 /// <summary>Enqueued by MQTT OnMessageReceived for VDA5050 order topic.</summary>
 public sealed record ProcessOrderCmd(Vda5050Order Order) : AgvCommand;
 

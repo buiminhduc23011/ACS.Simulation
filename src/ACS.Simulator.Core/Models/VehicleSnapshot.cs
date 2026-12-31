@@ -42,7 +42,13 @@ public sealed record VehicleSnapshot(
     double FullChargeHours,
     double ContinuousOperatingHours,
     double OrderEchoDelaySeconds,
-    ScreenNotification? ActiveNotification)
+    ScreenNotification? ActiveNotification,
+    string CurrentNodeId = "",
+    int CurrentNodeSequenceId = 0,
+    string? CurrentActionId = null,
+    string? CurrentActionType = null,
+    string? CurrentActionStatus = null,
+    DateTime StateUpdatedAtUtc = default)
 {
     public bool HasErrors => Errors.Count > 0;
     public bool HasFatalErrors => Errors.Any(e => !string.Equals(e.ErrorLevel, "WARNING", StringComparison.OrdinalIgnoreCase));

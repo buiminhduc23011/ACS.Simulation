@@ -62,6 +62,8 @@ public partial class VirtualAgv
             _currentState.LastNodeId = reportedNodeId ?? string.Empty;
             _currentState.LastNodeSequenceId = currentNode.SequenceId;
             _currentState.DistanceSinceLastNode = 0;
+            // Loại node vừa tới khỏi nodeStates trước khi publish/đi tiếp.
+            SyncOrderStates();
 
             _currentState.AgvPosition!.X = _currentX;
             _currentState.AgvPosition.Y = _currentY;
@@ -75,18 +77,18 @@ public partial class VirtualAgv
                 await PublishStateAsync(true);
                 return;
             }
-            if (TrySetupFlyThrough(currentNode, rotationTolerance)) return;
+            if (await TrySetupFlyThroughAsync(currentNode, rotationTolerance)) return;
             if (TryContinueInPlaceArrivalRotation(rotationTolerance)) return;
 
             if (_arrivalTheta.HasValue) _currentTheta = NormalizeAngle(_arrivalTheta.Value);
 
             // Giữ Driving khi xe đi tiếp qua node trung gian.
-            bool hasNodeActions = currentNode.Actions is { Count: > 0 };
+            bool hasBlockingNodeActions = HasBlockingNodeActions(currentNode);
             int nextIdx = _currentNodeIndex + 1;
             var nextNode = (_currentOrder != null && nextIdx >= 0 && nextIdx < _currentOrder.Nodes.Count)
                 ? _currentOrder.Nodes[nextIdx]
                 : null;
-            bool willStop = hasNodeActions
+            bool willStop = hasBlockingNodeActions
                 || nextNode == null
                 || !nextNode.Released
                 || _pauseLatched
@@ -114,7 +116,7 @@ public partial class VirtualAgv
                 await PublishStateAsync(true);
             }
 
-            await ExecuteNodeActionsAsync(currentNode);
+            if (await StartNodeActionsAsync(currentNode)) return;
             await ExecuteNextNodeAsync();
             return;
         }
@@ -367,11 +369,11 @@ public partial class VirtualAgv
 
 
     // Đi thẳng qua node trung gian nếu đường tiếp theo cho phép giữ hướng và tốc độ.
-    private bool TrySetupFlyThrough(Node currentNode, double rotationTolerance)
+    private async Task<bool> TrySetupFlyThroughAsync(Node currentNode, double rotationTolerance)
     {
         if (_currentOrder == null) return false;
         if (_pauseLatched || _currentState.Paused || HasBlockingErrors(_currentState.Errors)) return false;
-        if (currentNode.Actions is { Count: > 0 }) return false;
+        if (HasBlockingNodeActions(currentNode)) return false;
 
         int nextIndex = _currentNodeIndex + 1;
         if (nextIndex < 0 || nextIndex >= _currentOrder.Nodes.Count) return false;
@@ -409,6 +411,15 @@ public partial class VirtualAgv
         _arrivalTheta = savedArrival;
         if (wouldReverse != wasReversing) return false;
 
+        // Action NONE/SOFT tại node bay qua vẫn được ghi nhận nhưng không dừng xe.
+        if (currentNode.Actions is { Count: > 0 })
+        {
+            foreach (var action in currentNode.Actions.Where(action => !ActionBlockingType.IsHard(action)))
+            {
+                await ScheduleActionAsync(action, onCompleted: null);
+            }
+        }
+
         FinishEdgeActions();
         _currentNodeIndex = nextIndex;
         _prevNodeId = currentNode.NodeId ?? string.Empty;
@@ -430,9 +441,9 @@ public partial class VirtualAgv
         _activeTrajectoryPoints = null;
         if (edge?.Trajectory?.ControlPoints is { Count: > 0 } points)
         {
-            // LIF gồm cả hai đầu mút, CurveUtils chỉ cần điểm điều khiển ở giữa.
-            var handles = points.Count > 2 ? points.GetRange(1, points.Count - 2) : points;
-            _activeTrajectoryPoints = CurveUtils.GenerateCurvePoints(_currentX, _currentY, _targetX, _targetY, handles, 50);
+            // VDA/LIF controlPoints gồm cả hai đầu mút; evaluate đúng degree/knotVector/weight.
+            _activeTrajectoryPoints = CurveUtils.GenerateTrajectoryPoints(
+                edge.Trajectory, _currentX, _currentY, _targetX, _targetY, 50);
         }
 
         ConfigureMovementPlan(node, edge);
@@ -484,7 +495,7 @@ public partial class VirtualAgv
     {
         if (_currentOrder == null) return true;
         if (nodeIndex >= _currentOrder.Nodes.Count - 1) return true; // node cuối
-        if (node.Actions is { Count: > 0 }) return true;
+        if (HasBlockingNodeActions(node)) return true;
         int nxt = nodeIndex + 1;
         if (nxt < 0 || nxt >= _currentOrder.Nodes.Count) return true;
         var nextNode = _currentOrder.Nodes[nxt];

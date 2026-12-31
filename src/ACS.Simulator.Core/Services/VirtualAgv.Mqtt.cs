@@ -1,94 +1,28 @@
 using ACS.Simulator.API.Core.Models;
 using Microsoft.Extensions.Logging;
-using MQTTnet;
 using MQTTnet.Client;
-using MQTTnet.Protocol;
 using System.Text;
 using System.Text.Json;
 
 namespace ACS.Simulator.API.Core.Services;
 
 /// <summary>
-/// VirtualAgv — MQTT connectivity: connect, subscribe, receive, publish, disconnect.
+/// VirtualAgv — MQTT ingress: nhận order/instantActions/notifications và đẩy vào actor channel.
+/// Kết nối/reconnect do MqttConnectionManager đảm nhiệm.
 /// </summary>
 public partial class VirtualAgv
 {
-    public async Task ConnectAsync()
+    public Task ConnectAsync() => _mqttConnection.ConnectAsync();
+
+    public Task DisconnectAsync() => _mqttConnection.DisconnectAsync();
+
+    public Task TriggerDisconnectAsync(int durationMs) => _mqttConnection.TriggerDisconnectAsync(durationMs);
+
+    private void EnqueueCommand(AgvCommand command)
     {
-        // Start lại gọi ConnectAsync lần nữa — bỏ qua nếu đã kết nối.
-        if (_mqttClient.IsConnected) return;
-
-        try
-        {
-            // Prepare Last Will message (CONNECTIONBROKEN) - published by broker if client disconnects ungracefully
-            var lastWillPayload = JsonSerializer.Serialize(new Vda5050Connection
-            {
-                HeaderId = 0,
-                Timestamp = DateTime.UtcNow.ToString("o"),
-                Version = "2.0.0",
-                Manufacturer = _config.Manufacturer,
-                SerialNumber = _config.SerialNumber,
-                ConnectionState = VDA5050ConnectionState.ConnectionBroken
-            });
-
-            var options = new MqttClientOptionsBuilder()
-                .WithTcpServer(_mqttConfig.Address, _mqttConfig.Port)
-                .WithClientId($"AGV_{_config.MacAddress.Replace(":", "")}")
-                .WithCleanSession()
-                .WithWillTopic(ConnectionTopic)
-                .WithWillPayload(Encoding.UTF8.GetBytes(lastWillPayload))
-                .WithWillRetain(true)
-                .WithWillQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                .Build();
-
-            AttachMqttHandler();
-
-            await _mqttClient.ConnectAsync(options);
-            _logger.LogInformation("AGV {SerialNumber} connected to MQTT broker at {Broker}:{Port}",
-                _config.SerialNumber, _mqttConfig.Address, _mqttConfig.Port);
-
-            // Subscribe to order topic with explicit QoS for reliable delivery.
-            await _mqttClient.SubscribeAsync(new MqttTopicFilterBuilder()
-                .WithTopic(OrderTopic)
-                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.ExactlyOnce)
-                .Build());
-            _logger.LogInformation("AGV {SerialNumber} subscribed to order topic: {Topic}", _config.SerialNumber, OrderTopic);
-
-            // Subscribe to instantActions topic with explicit QoS.
-            await _mqttClient.SubscribeAsync(new MqttTopicFilterBuilder()
-                .WithTopic(InstantActionsTopic)
-                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.ExactlyOnce)
-                .Build());
-            _logger.LogInformation("AGV {SerialNumber} subscribed to instantActions topic: {Topic}", _config.SerialNumber, InstantActionsTopic);
-
-            // Subscribe to notifications topic (ACS screen messages: INFO/WARNING/ERROR/CLEAR).
-            await _mqttClient.SubscribeAsync(new MqttTopicFilterBuilder()
-                .WithTopic(NotificationsTopic)
-                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.ExactlyOnce)
-                .Build());
-            _logger.LogInformation("AGV {SerialNumber} subscribed to notifications topic: {Topic}", _config.SerialNumber, NotificationsTopic);
-
-            // Publish ONLINE connection state (retain=true)
-            await PublishConnectionStateAsync(VDA5050ConnectionState.Online);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to connect AGV {SerialNumber} to MQTT broker", _config.SerialNumber);
-            throw;
-        }
-    }
-
-    public async Task DisconnectAsync()
-    {
-        if (_mqttClient.IsConnected)
-        {
-            // Publish OFFLINE gracefully before disconnecting
-            await PublishConnectionStateAsync(VDA5050ConnectionState.Offline);
-            await _mqttClient.DisconnectAsync();
-            _logger.LogInformation("AGV {SerialNumber} disconnected from MQTT broker", _config.SerialNumber);
-        }
-
-        DetachMqttHandler();
+        if (!_commandChannel.Writer.TryWrite(command))
+            _logger.LogWarning("AGV {SerialNumber} command queue is full; dropped {Command}",
+                _config.SerialNumber, command.GetType().Name);
     }
 
     private async Task OnMessageReceived(MqttApplicationMessageReceivedEventArgs e)
@@ -105,7 +39,7 @@ public partial class VirtualAgv
                 var order = JsonSerializer.Deserialize<Vda5050Order>(payload);
                 if (order != null)
                 {
-                    var ignoredManual = IsManualOperatingMode();
+                    var ignoredManual = IsManualOperatingModeFromSnapshot();
                     var safetyActionSummary = string.Join(", ", (order.Nodes ?? [])
                         .SelectMany(node => node.Actions ?? [])
                         .Where(action => string.Equals(action.ActionType, AcsNodeActionType.DisableSafetyFront, StringComparison.OrdinalIgnoreCase) ||
@@ -129,24 +63,19 @@ public partial class VirtualAgv
                     }
 
                     // Giả lập nghẽn mạng: inbound đã log ở trên, nhưng echo trong state
-                    // (OrderId/NodeStates) chỉ xảy ra sau khi order vào actor. Delay ở đây
-                    // giữ actor rảnh để xe vẫn chạy order cũ / publish state cũ.
-                    var echoDelaySec = _orderEchoDelaySeconds;
+                    // chỉ xảy ra sau khi order vào actor. Delay ở đây không chặn callback.
+                    var echoDelaySec = OrderEchoDelaySeconds;
                     if (echoDelaySec > 0)
                     {
                         _logger.LogInformation(
                             "AGV {SerialNumber} delaying order {OrderId} echo by {Delay:F1}s (network stall simulation)",
                             _config.SerialNumber, order.OrderId, echoDelaySec);
-                        // Không await trong MQTT callback để cancel/pause không bị chặn theo.
                         _ = DelayAndEnqueueOrderAsync(order, echoDelaySec);
                         return;
                     }
 
-                    // A base order replacement must interrupt a running action before the actor
-                    // reaches the queued command. Same-order updates are extensions; leave their
-                    // token live so the actor can merge the update and execute later actions.
                     CancelActionForIncomingOrderIfReplacing(order);
-                    await _commandChannel.Writer.WriteAsync(new ProcessOrderCmd(order));
+                    EnqueueCommand(new ProcessOrderCmd(order));
                 }
                 else
                 {
@@ -184,52 +113,28 @@ public partial class VirtualAgv
                         accepted: true,
                         note: actionSummary);
 
-                    // Only cancelOrder (and E-stop elsewhere) may cancel a running pick/drop action.
-                    // startPause must stop movement only — cancelling the action token turns pick into
-                    // FAILED ("Cancelled by new order") and aborts the workflow before drop.
+                    // Chỉ cancelOrder và E-stop được hủy action đang chạy; startPause chỉ dừng movement.
                     var hasCancelOrder = false;
                     var hasStartPause = false;
                     var hasStopPause = false;
                     foreach (var action in instantActions.Actions)
                     {
-                        if (action.ActionType == null)
-                        {
-                            continue;
-                        }
-
+                        if (action.ActionType == null) continue;
                         if (action.ActionType.Equals("cancelOrder", StringComparison.OrdinalIgnoreCase))
-                        {
                             hasCancelOrder = true;
-                        }
                         else if (action.ActionType.Equals("startPause", StringComparison.OrdinalIgnoreCase) ||
                                  action.ActionType.Equals("pause", StringComparison.OrdinalIgnoreCase))
-                        {
                             hasStartPause = true;
-                        }
                         else if (action.ActionType.Equals("stopPause", StringComparison.OrdinalIgnoreCase) ||
                                  action.ActionType.Equals("resume", StringComparison.OrdinalIgnoreCase))
-                        {
                             hasStopPause = true;
-                        }
                     }
 
-                    if (hasCancelOrder)
-                    {
-                        SafeCancelActionToken();
-                    }
+                    if (hasCancelOrder) SafeCancelActionToken();
+                    if (hasStartPause) _pauseLatched = true;
+                    else if (hasStopPause) _pauseLatched = false;
 
-                    // Atomic pause request only — actor path owns movement/state/velocity mutations.
-                    // Movement ticks honor _pauseLatched and re-check before committing a step.
-                    if (hasStartPause)
-                    {
-                        _pauseLatched = true;
-                    }
-                    else if (hasStopPause)
-                    {
-                        _pauseLatched = false;
-                    }
-
-                    await _commandChannel.Writer.WriteAsync(new ProcessInstantActionsCmd(instantActions));
+                    EnqueueCommand(new ProcessInstantActionsCmd(instantActions));
                 }
                 catch (JsonException ex) when (PayloadUsesLegacyInstantActionsProperty(payload))
                 {
@@ -269,6 +174,8 @@ public partial class VirtualAgv
         {
             _logger.LogError(ex, "Error processing message for AGV {SerialNumber}", _config.SerialNumber);
         }
+
+        await Task.CompletedTask;
     }
 
     /// <summary>Handle ACS screen notification {type,msg,duration}: update the simulated display.</summary>
@@ -297,7 +204,7 @@ public partial class VirtualAgv
                 : new ScreenNotification(
                     type,
                     msg ?? string.Empty,
-                    duration > 0 ? DateTime.UtcNow.AddSeconds(duration) : null);
+                    duration > 0 ? _timeProvider.GetUtcNow().UtcDateTime.AddSeconds(duration) : null);
 
             RecordInboundMqttMessage("notifications", topic, payload, accepted: true,
                 note: $"type={type}, duration={duration}s");
@@ -316,10 +223,10 @@ public partial class VirtualAgv
         try
         {
             var token = _loopCts?.Token ?? CancellationToken.None;
-            await Task.Delay(TimeSpan.FromSeconds(delaySeconds), token);
+            await Task.Delay(TimeSpan.FromSeconds(delaySeconds), _timeProvider, token);
             if (!_isRunning) return;
             CancelActionForIncomingOrderIfReplacing(order);
-            await _commandChannel.Writer.WriteAsync(new ProcessOrderCmd(order), token);
+            EnqueueCommand(new ProcessOrderCmd(order));
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -330,15 +237,12 @@ public partial class VirtualAgv
 
     private void CancelActionForIncomingOrderIfReplacing(Vda5050Order incomingOrder)
     {
-        var activeOrder = _currentOrder;
-        var isNewBaseOrder = activeOrder == null ||
-            (!string.Equals(activeOrder.OrderId, incomingOrder.OrderId, StringComparison.OrdinalIgnoreCase) &&
-             incomingOrder.OrderUpdateId == 0);
-
-        if (isNewBaseOrder)
-        {
-            SafeCancelActionToken();
-        }
+        var snapshot = _snapshot;
+        var activeOrderId = snapshot?.OrderId;
+        var isNewBaseOrder = incomingOrder.OrderUpdateId == 0 &&
+            (string.IsNullOrEmpty(activeOrderId) ||
+             !string.Equals(activeOrderId, incomingOrder.OrderId, StringComparison.OrdinalIgnoreCase));
+        if (isNewBaseOrder) SafeCancelActionToken();
     }
 
     private void SafeCancelActionToken()
@@ -359,97 +263,5 @@ public partial class VirtualAgv
         {
             return false;
         }
-    }
-
-    private async Task PublishConnectionStateAsync(string state)
-    {
-        try
-        {
-            var payload = JsonSerializer.Serialize(new Vda5050Connection
-            {
-                HeaderId = GetNextHeaderId(),
-                Timestamp = DateTime.UtcNow.ToString("o"),
-                Version = "2.0.0",
-                Manufacturer = _config.Manufacturer,
-                SerialNumber = _config.SerialNumber,
-                ConnectionState = state
-            });
-
-            var message = new MqttApplicationMessageBuilder()
-                .WithTopic(ConnectionTopic)
-                .WithPayload(Encoding.UTF8.GetBytes(payload))
-                .WithRetainFlag(true)
-                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                .Build();
-
-            await _mqttClient.PublishAsync(message);
-            _logger.LogInformation("AGV {SerialNumber} published connection state: {State}", _config.SerialNumber, state);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to publish connection state for AGV {SerialNumber}", _config.SerialNumber);
-        }
-    }
-
-    // ── Disconnect / Reconnect ──────────────────────────────────
-
-    /// <summary>Force-disconnect from MQTT broker, automatically reconnect after durationMs.</summary>
-    public async Task TriggerDisconnectAsync(int durationMs)
-    {
-        if (!_mqttClient.IsConnected) return;
-
-        _logger.LogWarning("AGV {SerialNumber} temporary disconnect triggered ({Duration}ms)", _config.SerialNumber, durationMs);
-
-        _disconnectCts?.Cancel();
-        _disconnectCts?.Dispose();
-        _disconnectCts = new CancellationTokenSource();
-        var ct = _disconnectCts.Token;
-
-        await _mqttClient.DisconnectAsync();
-        DetachMqttHandler();
-
-        _disconnectTask = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(durationMs, ct);
-                if (ct.IsCancellationRequested || _disposed || !_isRunning)
-                {
-                    return;
-                }
-
-                await ConnectAsync();
-                _logger.LogInformation("AGV {SerialNumber} reconnected after {Duration}ms", _config.SerialNumber, durationMs);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "AGV {SerialNumber} failed to reconnect after disconnect", _config.SerialNumber);
-            }
-        });
-    }
-
-    private void AttachMqttHandler()
-    {
-        if (_mqttHandlerAttached)
-        {
-            return;
-        }
-
-        _mqttClient.ApplicationMessageReceivedAsync += OnMessageReceived;
-        _mqttHandlerAttached = true;
-    }
-
-    private void DetachMqttHandler()
-    {
-        if (!_mqttHandlerAttached)
-        {
-            return;
-        }
-
-        _mqttClient.ApplicationMessageReceivedAsync -= OnMessageReceived;
-        _mqttHandlerAttached = false;
     }
 }

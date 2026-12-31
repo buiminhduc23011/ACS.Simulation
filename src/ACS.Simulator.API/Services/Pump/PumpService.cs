@@ -74,10 +74,7 @@ public sealed class PumpService
     private bool _rateWarned;
 
     // Giới hạn tải + metric.
-    private readonly object _throttleGate = new();
-    private readonly Queue<DateTime> _secondWindow = new();
-    private readonly Queue<DateTime> _requestTimes = new();
-    private readonly Queue<DateTime> _errorTimes = new();
+    private readonly PumpThrottle _throttle = new();
 
     public PumpService(
         IHttpClientFactory httpClientFactory,
@@ -174,12 +171,7 @@ public sealed class PumpService
         keySource = source;
 
         int reqMin, errMin, backoffMs;
-        lock (_throttleGate)
-        {
-            PruneMinuteLocked(DateTime.UtcNow);
-            reqMin = _requestTimes.Count;
-            errMin = _errorTimes.Count;
-        }
+        (reqMin, errMin) = _throttle.GetMinuteCounts();
         lock (_gate)
         {
             backoffMs = _backoffUntilUtc > DateTime.UtcNow
@@ -1112,12 +1104,8 @@ public sealed class PumpService
 
     private void CheckRateWarning()
     {
-        int reqMin, warn;
-        lock (_throttleGate)
-        {
-            PruneMinuteLocked(DateTime.UtcNow);
-            reqMin = _requestTimes.Count;
-        }
+        int reqMin = _throttle.GetRequestsLastMinute();
+        int warn;
         lock (_gate) warn = _warnRequestsPerMinute;
         bool over = reqMin > warn;
         bool changed;
@@ -1135,58 +1123,16 @@ public sealed class PumpService
 
     // ---- Giới hạn tải + metric (không khóa _gate khi chờ) ----
 
-    private async Task WaitForRateSlotAsync(CancellationToken cancellationToken)
+    private Task WaitForRateSlotAsync(CancellationToken cancellationToken)
     {
         int maxRps;
         lock (_gate) maxRps = _maxRequestsPerSecond;
-        while (true)
-        {
-            TimeSpan wait;
-            lock (_throttleGate)
-            {
-                var now = DateTime.UtcNow;
-                while (_secondWindow.Count > 0 && (now - _secondWindow.Peek()).TotalSeconds >= 1)
-                    _secondWindow.Dequeue();
-                if (_secondWindow.Count < Math.Max(1, maxRps))
-                {
-                    _secondWindow.Enqueue(now);
-                    return;
-                }
-                wait = _secondWindow.Peek().AddSeconds(1) - now;
-                if (wait < TimeSpan.Zero)
-                    wait = TimeSpan.Zero;
-            }
-            await Task.Delay(wait, cancellationToken);
-        }
+        return _throttle.WaitForRateSlotAsync(maxRps, cancellationToken);
     }
 
-    private void RecordRequest()
-    {
-        lock (_throttleGate)
-        {
-            var now = DateTime.UtcNow;
-            _requestTimes.Enqueue(now);
-            PruneMinuteLocked(now);
-        }
-    }
+    private void RecordRequest() => _throttle.RecordRequest();
 
-    private void RecordError()
-    {
-        lock (_throttleGate)
-        {
-            var now = DateTime.UtcNow;
-            _errorTimes.Enqueue(now);
-            PruneMinuteLocked(now);
-        }
-    }
-
-    private void PruneMinuteLocked(DateTime now)
-    {
-        while (_requestTimes.Count > 0 && (now - _requestTimes.Peek()).TotalMinutes >= 1)
-            _requestTimes.Dequeue();
-        while (_errorTimes.Count > 0 && (now - _errorTimes.Peek()).TotalMinutes >= 1)
-            _errorTimes.Dequeue();
-    }
+    private void RecordError() => _throttle.RecordError();
 
     // ---- Runtime helpers ----
 

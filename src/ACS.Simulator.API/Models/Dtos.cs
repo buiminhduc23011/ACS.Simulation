@@ -63,6 +63,7 @@ public record MqttConfigDto(string Host, int Port);
 public record AcsApiConfigDto(string BaseUrl);
 
 public record SimMapInfoDto(string MapId, string MapName, int NodeCount, int EdgeCount);
+public record SimMapGraphDto(string MapId, string MapName, List<ACS.Simulator.API.Core.Models.SimNodeDto> Nodes, List<ACS.Simulator.API.Core.Models.SimEdgeDto> Edges);
 
 // Response DTOs
 
@@ -117,7 +118,16 @@ public record AgvSummaryDto(
     double OrderEchoDelaySeconds = 0,
     MotionConfigDto? Motion = null,
     ActionsConfigDto? Actions = null,
-    BatteryConfigDto? Battery = null
+    BatteryConfigDto? Battery = null,
+    string CurrentNodeId = "",
+    int CurrentNodeSequenceId = 0,
+    string? CurrentActionId = null,
+    string? CurrentActionType = null,
+    string? CurrentActionStatus = null,
+    DateTime? StateUpdatedAtUtc = null,
+    List<ErrorDto>? Errors = null,
+    bool Paused = false,
+    string LastNodeId = ""
 );
 
 /// <summary>Notification currently shown on the AGV screen (ACS → notifications topic).</summary>

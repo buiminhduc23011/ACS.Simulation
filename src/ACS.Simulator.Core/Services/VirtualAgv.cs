@@ -19,6 +19,12 @@ public partial class VirtualAgv : IVirtualAgv
     private readonly ActionsConfig _actionsConfig;
     private readonly BatteryConfig _batteryConfig;
     private readonly IMqttClient _mqttClient;
+    private readonly MqttConnectionManager _mqttConnection;
+    private readonly StatePublisher _statePublisher;
+    private readonly ActionScheduler _actionScheduler = new();
+    private readonly Queue<VdaAction> _pendingHardNodeActions = new();
+    private readonly HashSet<string> _processedInstantActionIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<string> _processedInstantActionOrder = new();
 
     private double _batteryLevel;
     private bool _isCharging = false;
@@ -42,19 +48,18 @@ public partial class VirtualAgv : IVirtualAgv
     private bool _isRunning = false;
     private bool _disposed = false;
     private volatile VehicleSnapshot? _snapshot;
-    private volatile string? _lastPublishedStateJson;
     // Chống dồn tick trong channel khi actor bận action.
     private int _movementTickQueued;
     private int _stateTickQueued;
     private int _visualizationTickQueued;
+    private int _actionTickQueued;
+    private Timer? _actionTimer;
+    private DateTime _lastActionPublishAt = DateTime.MinValue;
 
     // Không readonly: StopAsync complete channel rồi tạo lại để Start sau đó hoạt động.
     private Channel<AgvCommand> _commandChannel;
     private CancellationTokenSource? _loopCts;
     private Task? _eventLoopTask;
-    private CancellationTokenSource? _disconnectCts;
-    private Task? _disconnectTask;
-    private bool _mqttHandlerAttached;
 
     private Timer? _manualPositionTimer;
     private DateTime _lastManualPositionUpdate = DateTime.MinValue;
@@ -87,14 +92,12 @@ public partial class VirtualAgv : IVirtualAgv
     private CancellationTokenSource? _actionCts;
     // Test hook: giữ action ở WAITING, không cho FINISHED cho tới khi tắt.
     private volatile bool _holdActions;
-    // True khi event loop đang bị hold; timer không enqueue để tránh dồn channel.
-    private volatile bool _actionHoldBlocking;
     // MQTT đặt cờ pause ngay cả khi vòng lặp còn bận pick/drop.
     private volatile bool _pauseLatched;
 
     private const double MaxOrderEchoDelaySeconds = 300.0;
-    private double _orderEchoDelaySeconds;
-    public double OrderEchoDelaySeconds => _orderEchoDelaySeconds;
+    private long _orderEchoDelayBits;
+    public double OrderEchoDelaySeconds => BitConverter.Int64BitsToDouble(Interlocked.Read(ref _orderEchoDelayBits));
     private const int MaxInboundMqttMessages = 50;
     private readonly object _inboundMessagesLock = new();
     private readonly LinkedList<InboundMqttMessage> _inboundMessages = new();
@@ -114,7 +117,8 @@ public partial class VirtualAgv : IVirtualAgv
     public bool IsConnected    => _mqttClient?.IsConnected ?? false;
     public bool IsRunning      => _isRunning;
     public bool IsHoldingActions => _holdActions;
-    public Vda5050State CurrentState => _currentState;
+    // API chỉ nhận bản clone để không đọc state đang được actor sửa.
+    public Vda5050State CurrentState => GetPublishedStateSnapshot();
     public ScreenNotification? ActiveNotification =>
         _activeNotification is { } n && n.ExpiresAtUtc <= _timeProvider.GetUtcNow().UtcDateTime ? null : _activeNotification;
 
@@ -227,6 +231,10 @@ public partial class VirtualAgv : IVirtualAgv
 
         var factory = new MqttFactory();
         _mqttClient = factory.CreateMqttClient();
+        _mqttConnection = new MqttConnectionManager(
+            _mqttClient, config, mqttConfig, logger, _timeProvider, GetNextHeaderId, OnMessageReceived, () => _isRunning);
+        _statePublisher = new StatePublisher(
+            _mqttClient, StateTopic, VisualizationTopic, logger, _timeProvider, GetNextHeaderId);
 
         _commandChannel = CreateCommandChannel();
         _snapshot = CaptureSnapshot();
@@ -235,16 +243,23 @@ public partial class VirtualAgv : IVirtualAgv
     /// <summary>Bản chụp bất biến an toàn để đọc từ thread khác actor.</summary>
     public VehicleSnapshot GetSnapshot() => _snapshot ?? CaptureSnapshot();
 
-    /// <summary>Clone state đã publish gần nhất (fallback state hiện tại nếu chưa publish).</summary>
+    /// <summary>Clone state đã publish gần nhất (fallback clone state hiện tại nếu chưa publish).</summary>
     public Vda5050State GetPublishedStateSnapshot()
     {
-        var json = _lastPublishedStateJson;
+        var json = _statePublisher.LastPublishedStateJson;
         if (!string.IsNullOrEmpty(json))
         {
             try { return JsonSerializer.Deserialize<Vda5050State>(json) ?? new Vda5050State(); }
             catch (JsonException) { }
         }
-        return CurrentState;
+        try
+        {
+            return JsonSerializer.Deserialize<Vda5050State>(JsonSerializer.Serialize(_currentState)) ?? new Vda5050State();
+        }
+        catch (JsonException)
+        {
+            return new Vda5050State();
+        }
     }
 
     private static Channel<AgvCommand> CreateCommandChannel() => Channel.CreateBounded<AgvCommand>(

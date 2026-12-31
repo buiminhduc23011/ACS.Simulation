@@ -13,21 +13,11 @@ public partial class VirtualAgv
     {
         if (_currentOrder == null) return;
         _currentState.NodeStates.Clear();
-        int startIndex = Math.Max(0, _currentNodeIndex);
-        if (startIndex < _currentOrder.Nodes.Count)
-        {
-            for (int j = startIndex; j < _currentOrder.Nodes.Count; j++)
-            {
-                var node = _currentOrder.Nodes[j];
-                _currentState.NodeStates.Add(new NodeState
-                {
-                    NodeId = node.NodeId,
-                    SequenceId = node.SequenceId,
-                    Released = node.Released,
-                    NodePosition = node.NodePosition
-                });
-            }
-        }
+        _currentState.NodeStates.AddRange(StateSnapshotBuilder.BuildNodeStates(
+            _currentOrder,
+            _currentNodeIndex,
+            _currentState.LastNodeId,
+            _currentState.LastNodeSequenceId));
         _currentState.EdgeStates.Clear();
         if (_isMoving && GetCurrentEdge() is { } orderEdge)
         {
@@ -71,95 +61,46 @@ public partial class VirtualAgv
         });
     }
 
-    private DateTime _lastStatePublishAt = DateTime.MinValue;
-    private string _lastStatePublishKey = string.Empty;
-
-    // Key phải bao phủ mọi field vận hành để không gộp mất thay đổi quan trọng.
-    private string BuildStatePublishKey()
-    {
-        var state = _currentState;
-        return string.Concat(
-            state.Driving ? "D" : "d",
-            state.Paused ? "P" : "p",
-            "|m", state.OperatingMode ?? "",
-            "|e", state.Errors.Count, ":", string.Join(";", state.Errors.Select(e => $"{e.ErrorType}/{e.ErrorLevel}/{e.ErrorDescription}")),
-            "|s", state.SafetyState?.EStop ?? "", "/", state.SafetyState?.FieldViolation == true ? "1" : "0",
-            "|", state.OrderId ?? "",
-            "#", state.OrderUpdateId,
-            "@", state.LastNodeId ?? "",
-            ":", state.LastNodeSequenceId,
-            "|", state.NewBaseRequest,
-            "|b", state.BatteryState?.BatteryCharge.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) ?? "",
-            state.BatteryState?.Charging == true ? "C" : "c",
-            "|l", string.Join(";", state.Loads.Select(l => $"{l.LoadId}/{l.LoadType}/{l.LoadPosition}")),
-            "|n", string.Join(";", state.NodeStates.Select(n => $"{n.SequenceId}:{n.Released}")),
-            "|g", string.Join(";", state.EdgeStates.Select(e => $"{e.SequenceId}:{e.Released}")),
-            "|a", string.Join(",", state.ActionStates.Select(a => $"{a.ActionId}:{a.ActionStatus}")));
-    }
+    private string BuildStatePublishKey() => StateSnapshotBuilder.BuildPublishKey(_currentState);
 
     private async Task PublishStateAsync(bool immediate)
     {
+        SyncOrderStates();
         if (!_mqttClient.IsConnected) return;
 
-        // Chỉ gộp các bản tin tức thời trùng trạng thái, giữ nguyên nhịp gửi định kỳ.
         var now = _timeProvider.GetUtcNow().UtcDateTime;
-        if (immediate && now - _lastStatePublishAt < TimeSpan.FromMilliseconds(750) && BuildStatePublishKey() == _lastStatePublishKey)
-            return;
-
-        try
+        if (!immediate && _batteryConfig.Enabled)
         {
-            SyncOrderStates();
-            if (!immediate && _batteryConfig.Enabled)
+            double elapsedMinutes = (now - _lastIdleDrainTime).TotalMinutes;
+            _lastIdleDrainTime = now;
+
+            if (_isCharging)
             {
-                double elapsedMinutes = (now - _lastIdleDrainTime).TotalMinutes;
-                _lastIdleDrainTime = now;
-
-                if (_isCharging)
+                _batteryLevel = Math.Min(100.0, _batteryLevel + _batteryConfig.ChargeRatePerMinute * elapsedMinutes);
+                _currentState.BatteryState.BatteryCharge = _batteryLevel;
+                _currentState.BatteryState.Reach = CalculateReach(_batteryLevel);
+                if (_batteryLevel >= 100.0)
                 {
-                    _batteryLevel = Math.Min(100.0, _batteryLevel + _batteryConfig.ChargeRatePerMinute * elapsedMinutes);
-                    _currentState.BatteryState.BatteryCharge = _batteryLevel;
-                    _currentState.BatteryState.Reach = CalculateReach(_batteryLevel);
-                    if (_batteryLevel >= 100.0)
-                    {
-                        _isCharging = false;
-                        _currentState.BatteryState.Charging = false;
-                        _logger.LogInformation("{Serial} stopped charging at full battery", _config.SerialNumber);
-                    }
+                    _isCharging = false;
+                    _currentState.BatteryState.Charging = false;
+                    _logger.LogInformation("{Serial} stopped charging at full battery", _config.SerialNumber);
                 }
-                else if (!_isMoving && _batteryConfig.IdleTrickleChargeEnabled)
-                {
-                    _batteryLevel = Math.Min(
-                        100.0,
-                        _batteryLevel + _batteryConfig.IdleTrickleChargeRatePerMinute * elapsedMinutes);
-                    _currentState.BatteryState.BatteryCharge = _batteryLevel;
-                    _currentState.BatteryState.Reach = CalculateReach(_batteryLevel);
-                }
-
-                await CheckBatteryWarningAsync();
+            }
+            else if (!_isMoving && _batteryConfig.IdleTrickleChargeEnabled)
+            {
+                _batteryLevel = Math.Min(
+                    100.0,
+                    _batteryLevel + _batteryConfig.IdleTrickleChargeRatePerMinute * elapsedMinutes);
+                _currentState.BatteryState.BatteryCharge = _batteryLevel;
+                _currentState.BatteryState.Reach = CalculateReach(_batteryLevel);
             }
 
-            if (string.IsNullOrWhiteSpace(_currentState.LastNodeId)) TryPopulateLastNodeIdFromCurrentPose();
-
-            _currentState.HeaderId = GetNextHeaderId();
-            _currentState.Timestamp = now.ToString("o");
-
-            var json = JsonSerializer.Serialize(_currentState);
-            var message = new MqttApplicationMessageBuilder()
-                .WithTopic(StateTopic)
-                .WithPayload(json)
-                .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.ExactlyOnce)
-                .Build();
-
-            await _mqttClient.PublishAsync(message);
-
-            _lastPublishedStateJson = json;
-            _lastStatePublishAt = _timeProvider.GetUtcNow().UtcDateTime;
-            _lastStatePublishKey = BuildStatePublishKey();
+            await CheckBatteryWarningAsync();
         }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to publish state for {Serial}", _config.SerialNumber);
-        }
+
+        if (string.IsNullOrWhiteSpace(_currentState.LastNodeId)) TryPopulateLastNodeIdFromCurrentPose();
+
+        await _statePublisher.PublishStateAsync(_currentState, immediate);
     }
 
     // Xóa vận tốc trên cả hai bản tin để ACS không dự báo xe đang chạy sau khi dừng.
@@ -203,7 +144,7 @@ public partial class VirtualAgv
         // Capture the same payload shape PublishStateAsync would serialize.
         SyncOrderStates();
         _currentState.HeaderId = GetNextHeaderId();
-        _currentState.Timestamp = DateTime.UtcNow.ToString("o");
+        _currentState.Timestamp = _timeProvider.GetUtcNow().UtcDateTime.ToString("o");
         var json = JsonSerializer.Serialize(_currentState);
         return (
             json,
@@ -230,7 +171,7 @@ public partial class VirtualAgv
         });
         SyncOrderStates();
         _currentState.HeaderId = GetNextHeaderId();
-        _currentState.Timestamp = DateTime.UtcNow.ToString("o");
+        _currentState.Timestamp = _timeProvider.GetUtcNow().UtcDateTime.ToString("o");
         var json = JsonSerializer.Serialize(_currentState);
         return (
             json,
@@ -253,8 +194,11 @@ public partial class VirtualAgv
     }
 
     /// <summary>Test seam: process a full order without MQTT/event-loop.</summary>
-    internal Task ProcessOrderForTestsAsync(Vda5050Order order)
-        => ProcessOrderAsync(order);
+    internal async Task ProcessOrderForTestsAsync(Vda5050Order order)
+    {
+        await ProcessOrderAsync(order);
+        RefreshSnapshot();
+    }
 
     /// <summary>Test seam: snapshot the assembled order after applying one or more updates.</summary>
     internal Vda5050Order? GetCurrentOrderForTests()
@@ -280,13 +224,14 @@ public partial class VirtualAgv
     /// <summary>Test seam: run one periodic battery/state tick with a controlled elapsed time.</summary>
     internal Task RunBatteryTickForTestsAsync(TimeSpan elapsed)
     {
-        _lastIdleDrainTime = DateTime.UtcNow - elapsed;
+        _lastIdleDrainTime = _timeProvider.GetUtcNow().UtcDateTime - elapsed;
         return PublishStateAsync(immediate: false);
     }
 
     /// <summary>Test seam: process a single instant action without MQTT.</summary>
-    internal Task ProcessInstantActionForTestsAsync(string actionType, string actionId)
-        => ProcessInstantActionsAsync(new Vda5050InstantActions
+    internal async Task ProcessInstantActionForTestsAsync(string actionType, string actionId)
+    {
+        await ProcessInstantActionsAsync(new Vda5050InstantActions
         {
             Manufacturer = _config.Manufacturer,
             SerialNumber = _config.SerialNumber,
@@ -299,10 +244,15 @@ public partial class VirtualAgv
                 }
             ]
         });
+        RefreshSnapshot();
+    }
 
     /// <summary>Test seam: process a deserialized instant-action message without MQTT.</summary>
-    internal Task ProcessInstantActionsForTestsAsync(Vda5050InstantActions instantActions)
-        => ProcessInstantActionsAsync(instantActions);
+    internal async Task ProcessInstantActionsForTestsAsync(Vda5050InstantActions instantActions)
+    {
+        await ProcessInstantActionsAsync(instantActions);
+        RefreshSnapshot();
+    }
 
     /// <summary>Test seam: start actor loop so MQTT-style command enqueue is serialized.</summary>
     internal Task StartActorForTestsAsync() => StartAsync();
@@ -317,7 +267,7 @@ public partial class VirtualAgv
     /// <summary>Test seam: mirror MQTT order ingress, including replacement cancellation.</summary>
     internal async Task EnqueueMqttOrderForTestsAsync(Vda5050Order order)
     {
-        var echoDelaySec = _orderEchoDelaySeconds;
+        var echoDelaySec = OrderEchoDelaySeconds;
         if (echoDelaySec > 0)
         {
             await Task.Delay(TimeSpan.FromSeconds(echoDelaySec));
@@ -373,6 +323,20 @@ public partial class VirtualAgv
     internal void CancelActionTokenForTests()
         => _actionCts?.Cancel();
 
+    internal async Task AdvanceActionsForTestsAsync(TimeSpan elapsed)
+    {
+        await AdvanceActionsAsync(_timeProvider.GetUtcNow().UtcDateTime.Add(elapsed));
+        RefreshSnapshot();
+    }
+
+    internal int PendingActionCountForTests => _actionScheduler.Count;
+
+    internal async Task RunMovementTickForTestsAsync()
+    {
+        await UpdateMovementAsync();
+        RefreshSnapshot();
+    }
+
     internal string? GetActionStatusForTests(string actionId)
         => _currentState.ActionStates
             .FirstOrDefault(a => string.Equals(a.ActionId, actionId, StringComparison.OrdinalIgnoreCase))
@@ -395,30 +359,7 @@ public partial class VirtualAgv
             Omega = source?.Omega ?? 0
         };
 
-    private async Task PublishVisualizationAsync()
-    {
-        // Command còn trong channel sau khi disconnect (stop) — bỏ qua, tránh log lỗi rác.
-        if (!_mqttClient.IsConnected) return;
-
-        try
-        {
-            _currentVisualization.HeaderId = GetNextHeaderId();
-            _currentVisualization.Timestamp = _timeProvider.GetUtcNow().UtcDateTime;
-
-            var json = JsonSerializer.Serialize(_currentVisualization);
-            var message = new MqttApplicationMessageBuilder()
-                .WithTopic(VisualizationTopic)
-                .WithPayload(json)
-                .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce)
-                .Build();
-
-            await _mqttClient.PublishAsync(message);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to publish visualization for {Serial}", _config.SerialNumber);
-        }
-    }
+    private Task PublishVisualizationAsync() => _statePublisher.PublishVisualizationAsync(_currentVisualization);
 
     private async Task CheckBatteryWarningAsync()
     {

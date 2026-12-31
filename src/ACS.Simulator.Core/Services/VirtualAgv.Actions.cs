@@ -4,199 +4,100 @@ using Microsoft.Extensions.Logging;
 namespace ACS.Simulator.API.Core.Services;
 
 /// <summary>
-/// VirtualAgv — Actions: execute PICK/DROP/WAIT node actions, lift/lower load, error management,
-/// emergency stop, localization restore.
+/// VirtualAgv — Actions: schedule PICK/DROP/WAIT actions theo deadline, load state,
+/// error management, emergency stop, localization restore.
 /// </summary>
 public partial class VirtualAgv
 {
-    private async Task ExecuteActionAsync(VdaAction action)
-    {
-        _logger.LogInformation("AGV {SerialNumber} executing action {ActionType} (id: {ActionId})",
-            _config.SerialNumber, action.ActionType, action.ActionId);
+    private Task ExecuteActionAsync(VdaAction action) => ScheduleActionAsync(action, onCompleted: null);
 
-        var ct = _actionCts?.Token ?? CancellationToken.None;
+    // Không await thời gian action: chỉ đăng ký deadline rồi trả về cho actor.
+    private async Task ScheduleActionAsync(VdaAction action, Func<Task>? onCompleted)
+    {
+        _logger.LogInformation("AGV {SerialNumber} scheduling action {ActionType} (id: {ActionId}, blocking: {Blocking})",
+            _config.SerialNumber, action.ActionType, action.ActionId, ActionBlockingType.Normalize(action));
 
         var actionState = UpsertActionState(action, "WAITING");
-        await PublishStateAsync(true);
-
-        try
-        {
-            await WaitWhileActionsHeldAsync(actionState, ct);
-            actionState.ActionStatus = "RUNNING";
-            await PublishStateAsync(true);
-            Func<Task>? applyLoadStateAfterFinished = null;
-
-            if (GetActionParameterBool(action, "simFail"))
-            {
-                throw new InvalidOperationException("Simulated action failure");
-            }
-
-            switch (action.ActionType.ToUpper())
-            {
-                case "PICK":
-                case "LIFT":
-                    await DelayWithStatePublishAsync(_actionsConfig.LiftDurationMs, ct);
-                    applyLoadStateAfterFinished = async () =>
-                    {
-                        await DelayWithStatePublishAsync(_actionsConfig.LoadStateDelayMs, ct);
-                        _hasLoad = true;
-                        var loadId = GetActionParameterString(action, "loadId") ?? $"LOAD_{DateTime.UtcNow.Ticks}";
-                        if (GetActionParameterBool(action, "simLoadMismatch"))
-                        {
-                            loadId = $"MISMATCH_{DateTime.UtcNow.Ticks}";
-                        }
-
-                        _currentState.Loads.Add(new Load
-                        {
-                            LoadId = loadId,
-                            LoadType = GetActionParameterString(action, "loadType") ?? "pallet",
-                            LoadPosition = GetActionParameterString(action, "loadPosition") ?? "center",
-                            Weight = 100.0
-                        });
-                        _logger.LogInformation("AGV {SerialNumber} picked up load {LoadId}", _config.SerialNumber, loadId);
-                    };
-                    break;
-
-                case "DROP":
-                case "LOWER":
-                    await DelayWithStatePublishAsync(_actionsConfig.LowerDurationMs, ct);
-                    applyLoadStateAfterFinished = async () =>
-                    {
-                        await DelayWithStatePublishAsync(_actionsConfig.LoadStateDelayMs, ct);
-                        var loadId = GetActionParameterString(action, "loadId");
-                        var loadType = GetActionParameterString(action, "loadType");
-                        var loadPosition = GetActionParameterString(action, "loadPosition");
-
-                        if (!string.IsNullOrWhiteSpace(loadId))
-                        {
-                            _currentState.Loads.RemoveAll(load =>
-                                string.Equals(load.LoadId, loadId, StringComparison.OrdinalIgnoreCase));
-                        }
-                        else if (!string.IsNullOrWhiteSpace(loadType) || !string.IsNullOrWhiteSpace(loadPosition))
-                        {
-                            _currentState.Loads.RemoveAll(load =>
-                                (string.IsNullOrWhiteSpace(loadType) || string.Equals(load.LoadType, loadType, StringComparison.OrdinalIgnoreCase)) &&
-                                (string.IsNullOrWhiteSpace(loadPosition) || string.Equals(load.LoadPosition, loadPosition, StringComparison.OrdinalIgnoreCase)));
-                        }
-                        else
-                        {
-                            _currentState.Loads.Clear();
-                        }
-
-                        _hasLoad = _currentState.Loads.Count > 0;
-                        _logger.LogInformation("AGV {SerialNumber} dropped load", _config.SerialNumber);
-                    };
-                    break;
-
-                case "WAIT":
-                    var durationParam = action.ActionParameters?.FirstOrDefault(p => p.Key == "duration");
-                    int waitMs = durationParam != null ? Convert.ToInt32(durationParam.Value) : 1000;
-                    await DelayWithStatePublishAsync(waitMs, ct);
-                    _logger.LogInformation("AGV {SerialNumber} waited {Duration}ms", _config.SerialNumber, waitMs);
-                    break;
-
-                case "ACS.DISABLESAFETYFRONT":
-                case "ACS.DISABLESAFETYREAR":
-                    actionState.ResultDescription = "Simulator debug acknowledgement; no LiDAR behavior is simulated.";
-                    _logger.LogInformation(
-                        "AGV {SerialNumber} observed ACS safety action {ActionType} for debug only; simulated hardware is unchanged.",
-                        _config.SerialNumber,
-                        action.ActionType);
-                    break;
-
-                default:
-                    // Action tùy ý (finePositioning, vendor action...): giả lập chạy ~3-4s rồi FINISHED.
-                    _logger.LogInformation("AGV {SerialNumber} simulating generic action {ActionType}",
-                        _config.SerialNumber, action.ActionType);
-                    var jitter = Random.Shared.Next(-500, 501);
-                    await DelayWithStatePublishAsync(_actionsConfig.GenericActionDurationMs + jitter, ct);
-                    break;
-            }
-
-            await WaitWhileActionsHeldAsync(actionState, ct);
-
-            // ACS yêu cầu loads evidence và FINISHED nằm trong cùng một state được chấp nhận.
-            if (applyLoadStateAfterFinished != null)
-            {
-                await applyLoadStateAfterFinished();
-            }
-
-            actionState.ActionStatus = "FINISHED";
-            _logger.LogInformation("AGV {SerialNumber} finished action {ActionType}", _config.SerialNumber, action.ActionType);
-        }
-        catch (OperationCanceledException)
-        {
-            // Action cancelled by cancelOrder, new order replacement, or EStop — not by startPause.
-            actionState.ActionStatus = "FAILED";
-            actionState.ResultDescription = "Cancelled by cancelOrder or emergency stop";
-            _logger.LogInformation("AGV {SerialNumber} action {ActionType} cancelled", _config.SerialNumber, action.ActionType);
-            await PublishStateAsync(true);
-            throw;
-        }
-        catch (Exception ex)
-        {
-            actionState.ActionStatus = "FAILED";
-            _logger.LogError(ex, "AGV {SerialNumber} failed action {ActionType}", _config.SerialNumber, action.ActionType);
-        }
-
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        var plan = ActionExecutor.CreatePlan(action, actionState, _actionsConfig, now);
+        var ct = _actionCts?.Token ?? CancellationToken.None;
+        _actionScheduler.Schedule(plan, ct, onCompleted, now);
+        EnsureActionTimer();
         await PublishStateAsync(true);
     }
 
-    // Trong lúc action dài, vẫn gửi state định kỳ để ACS không đánh dấu offline sau 10s.
-    private async Task DelayWithStatePublishAsync(int durationMs, CancellationToken ct)
+    private async Task AdvanceActionsAsync(DateTime? nowOverride = null)
     {
-        var remaining = Math.Max(0, durationMs);
-        const int chunkMs = 1000;
-        while (remaining > 0)
+        if (!_actionScheduler.HasPending)
         {
-            ct.ThrowIfCancellationRequested();
-            var step = Math.Min(chunkMs, remaining);
-            await Task.Delay(step, ct);
-            remaining -= step;
-            if (remaining > 0) await PublishStateAsync(false);
+            StopActionTimerIfIdle();
+            return;
         }
-    }
 
-    // Test hook: giữ action ở WAITING và tự publish state trong lúc event loop bị block.
-    private async Task WaitWhileActionsHeldAsync(ActionState actionState, CancellationToken ct)
-    {
-        if (!_holdActions) return;
-        var previousDescription = actionState.ResultDescription;
-        actionState.ActionStatus = "WAITING";
-        actionState.ResultDescription = "Held by simulator action hold";
-        await PublishStateAsync(true);
-        _actionHoldBlocking = true;
-        try
+        var now = nowOverride ?? _timeProvider.GetUtcNow().UtcDateTime;
+        var result = _actionScheduler.Advance(now, _holdActions, item =>
         {
-            while (_holdActions && _isRunning && !_disposed)
+            if (ActionExecutor.ApplyLoadEffect(item.Plan, _currentState, out var hasLoad, now))
             {
-                await Task.Delay(1000, ct);
-                if (_holdActions && _isRunning && !_disposed)
-                    await PublishStateAsync(true);
+                _hasLoad = hasLoad;
+                _logger.LogInformation("AGV {SerialNumber} applied load effect for {ActionType}",
+                    _config.SerialNumber, item.Plan.Action.ActionType);
+            }
+        });
+
+        if (result.StateChanged)
+        {
+            await PublishStateAsync(true);
+            _lastActionPublishAt = now;
+        }
+
+        foreach (var completion in result.Completions)
+        {
+            try { await completion(); }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "{Serial} action continuation failed", _config.SerialNumber);
             }
         }
-        finally
+
+        if (_actionScheduler.HasPending && (now - _lastActionPublishAt) >= TimeSpan.FromSeconds(1))
         {
-            _actionHoldBlocking = false;
+            await PublishStateAsync(false);
+            _lastActionPublishAt = now;
         }
-        actionState.ResultDescription = previousDescription;
+
+        if (!_actionScheduler.HasPending) StopActionTimerIfIdle();
+        else EnsureActionTimer();
+    }
+
+    private void CancelScheduledActions(string reason)
+    {
+        var cancelled = _actionScheduler.CancelAll();
+        foreach (var item in cancelled)
+        {
+            item.Plan.State.ActionStatus = "FAILED";
+            item.Plan.State.ResultDescription = reason;
+        }
+        _pendingHardNodeActions.Clear();
+        if (cancelled.Count > 0)
+            _logger.LogInformation("{Serial} cancelled {Count} scheduled action(s)", _config.SerialNumber, cancelled.Count);
     }
 
     private static string? GetActionParameterString(VdaAction action, string key)
-        => action.ActionParameters?
-            .FirstOrDefault(parameter => string.Equals(parameter.Key, key, StringComparison.OrdinalIgnoreCase))
-            ?.Value
-            ?.ToString();
+        => ActionExecutor.GetParameter(action, key);
 
     private static bool GetActionParameterBool(VdaAction action, string key)
-    {
-        var raw = GetActionParameterString(action, key);
-        return bool.TryParse(raw, out var parsed) && parsed;
-    }
+        => ActionExecutor.IsParamTrue(action, key);
 
     // Internal: runs inside event loop
     private async Task LiftInternalAsync()
     {
+        if (_isRunning)
+        {
+            await ScheduleManualLoadActionAsync("PICK", "LIFT", addLoad: true, "Completed by simulator lift control");
+            return;
+        }
+
         var ct = _actionCts?.Token ?? CancellationToken.None;
         var action = FindCurrentNodeLoadAction("PICK", "LIFT");
         if (action != null)
@@ -209,7 +110,7 @@ public partial class VirtualAgv
         _hasLoad = true;
         _currentState.Loads.Add(new Load
         {
-            LoadId = action == null ? $"LOAD_{DateTime.UtcNow.Ticks}" : GetActionParameterString(action, "loadId") ?? $"LOAD_{DateTime.UtcNow.Ticks}",
+            LoadId = action == null ? $"LOAD_{_timeProvider.GetUtcNow().UtcDateTime.Ticks}" : GetActionParameterString(action, "loadId") ?? $"LOAD_{_timeProvider.GetUtcNow().UtcDateTime.Ticks}",
             LoadType = action == null ? "pallet" : GetActionParameterString(action, "loadType") ?? "pallet",
             LoadPosition = action == null ? "center" : GetActionParameterString(action, "loadPosition") ?? "center",
             Weight = 100.0
@@ -221,11 +122,17 @@ public partial class VirtualAgv
 
         _logger.LogInformation("AGV {SerialNumber} lift complete", _config.SerialNumber);
         await PublishStateAsync(true);
-        if (!_isRunning) RefreshSnapshot();
+        RefreshSnapshot();
     }
 
     private async Task LowerInternalAsync()
     {
+        if (_isRunning)
+        {
+            await ScheduleManualLoadActionAsync("DROP", "LOWER", addLoad: false, "Completed by simulator lower control");
+            return;
+        }
+
         var ct = _actionCts?.Token ?? CancellationToken.None;
         var action = FindCurrentNodeLoadAction("DROP", "LOWER");
         if (action != null)
@@ -248,7 +155,34 @@ public partial class VirtualAgv
         _hasLoad = _currentState.Loads.Count > 0;
         _logger.LogInformation("AGV {SerialNumber} lower complete", _config.SerialNumber);
         await PublishStateAsync(true);
-        if (!_isRunning) RefreshSnapshot();
+        RefreshSnapshot();
+    }
+
+    private async Task ScheduleManualLoadActionAsync(string actionType, string currentActionType, bool addLoad, string description)
+    {
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        var action = FindCurrentNodeLoadAction(currentActionType);
+        ActionState state;
+        if (action != null)
+        {
+            state = UpsertActionState(action, "RUNNING");
+            state.ResultDescription = description;
+        }
+        else
+        {
+            action = new VdaAction { ActionType = actionType, ActionId = $"manual-{actionType.ToLowerInvariant()}-{now.Ticks}" };
+            state = new ActionState { ActionId = action.ActionId, ActionType = actionType, ActionStatus = "RUNNING", ResultDescription = description };
+        }
+
+        var duration = addLoad ? _actionsConfig.LiftDurationMs : _actionsConfig.LowerDurationMs;
+        var plan = new ActionPlan(
+            action, state,
+            addLoad ? ActionEffect.AddLoad : ActionEffect.RemoveLoad,
+            Math.Max(0, duration), 0, description);
+        _actionScheduler.Schedule(plan, _actionCts?.Token ?? CancellationToken.None, onCompleted: null, now);
+        EnsureActionTimer();
+        _logger.LogInformation("AGV {SerialNumber} scheduled manual {ActionType}", _config.SerialNumber, actionType);
+        await PublishStateAsync(true);
     }
 
     private ActionState UpsertActionState(VdaAction action, string status)
@@ -285,36 +219,10 @@ public partial class VirtualAgv
     }
 
     private void RemoveLoadsForAction(VdaAction action)
-    {
-        var loadId = GetActionParameterString(action, "loadId");
-        var loadType = GetActionParameterString(action, "loadType");
-        var loadPosition = GetActionParameterString(action, "loadPosition");
-
-        if (!string.IsNullOrWhiteSpace(loadId))
-        {
-            _currentState.Loads.RemoveAll(load =>
-                string.Equals(load.LoadId, loadId, StringComparison.OrdinalIgnoreCase));
-        }
-        else if (!string.IsNullOrWhiteSpace(loadType) || !string.IsNullOrWhiteSpace(loadPosition))
-        {
-            _currentState.Loads.RemoveAll(load =>
-                (string.IsNullOrWhiteSpace(loadType) || string.Equals(load.LoadType, loadType, StringComparison.OrdinalIgnoreCase)) &&
-                (string.IsNullOrWhiteSpace(loadPosition) || string.Equals(load.LoadPosition, loadPosition, StringComparison.OrdinalIgnoreCase)));
-        }
-        else
-        {
-            _currentState.Loads.Clear();
-        }
-    }
+        => ActionExecutor.RemoveLoadsForAction(action, _currentState);
 
     // ── Error Management ─────────────────────────────────────────────────
 
-    /// <summary>
-    /// Add an error to the AGV state. Error will be sent with the next state publish.
-    /// </summary>
-    /// <param name="errorType">Type of error (e.g., "HARDWARE", "NAVIGATION", "COMMUNICATION")</param>
-    /// <param name="errorLevel">Level of error: "WARNING", "FATAL"</param>
-    /// <param name="description">Optional description of the error</param>
     public async Task AddErrorAsync(string errorType, string errorLevel = "WARNING", string? description = null)
     {
         _commandChannel.Writer.TryWrite(new AddErrorCmd(errorType, errorLevel, description));
@@ -323,7 +231,7 @@ public partial class VirtualAgv
 
     public async Task<bool> ClearErrorAsync(string errorType)
     {
-        bool exists = _currentState.Errors.Any(e => e.ErrorType.Equals(errorType, StringComparison.OrdinalIgnoreCase));
+        bool exists = GetSnapshot().Errors.Any(e => e.ErrorType.Equals(errorType, StringComparison.OrdinalIgnoreCase));
         _commandChannel.Writer.TryWrite(new ClearErrorCmd(errorType));
         await Task.CompletedTask;
         return exists;
@@ -331,7 +239,7 @@ public partial class VirtualAgv
 
     public async Task<int> ClearAllErrorsAsync()
     {
-        int count = _currentState.Errors.Count;
+        int count = GetSnapshot().Errors.Count;
         _commandChannel.Writer.TryWrite(new ClearErrorCmd(null));
         await Task.CompletedTask;
         return count;
@@ -375,6 +283,7 @@ public partial class VirtualAgv
                 _currentState.SafetyState.EStop = "MANUAL";
                 _currentState.SafetyState.FieldViolation = true;
                 _actionCts?.Cancel();
+                CancelScheduledActions("Cancelled by cancelOrder or emergency stop");
                 _logger.LogCritical("AGV {SerialNumber} EMERGENCY STOP activated", _config.SerialNumber);
                 break;
             case ErrorSideEffect.LocalizationLost:
@@ -404,12 +313,11 @@ public partial class VirtualAgv
     }
 
     /// <summary>Get current errors list</summary>
-    public IReadOnlyList<VdaError> GetErrors() => _currentState.Errors.AsReadOnly();
+    public IReadOnlyList<VdaError> GetErrors() => GetSnapshot().Errors;
 
     /// <summary>Check if AGV has any errors</summary>
-    public bool HasErrors => _currentState.Errors.Count > 0;
+    public bool HasErrors => GetSnapshot().HasErrors;
 
     /// <summary>Check if AGV has any fatal errors</summary>
-    public bool HasFatalErrors => _currentState.Errors.Any(e =>
-        e.ErrorLevel.Equals("FATAL", StringComparison.OrdinalIgnoreCase));
+    public bool HasFatalErrors => GetSnapshot().HasFatalErrors;
 }

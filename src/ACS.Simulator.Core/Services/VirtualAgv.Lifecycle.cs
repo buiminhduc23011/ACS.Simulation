@@ -16,6 +16,7 @@ public partial class VirtualAgv
         _movementTickQueued = 0;
         _stateTickQueued = 0;
         _visualizationTickQueued = 0;
+        _actionTickQueued = 0;
         _statePublishTimer = new Timer(
             _ => EnqueueTickOnce(ref _stateTickQueued, new StatePublishTickCmd(false)),
             null,
@@ -42,18 +43,6 @@ public partial class VirtualAgv
 
         // Huỷ action đang chạy để event loop thoát nhanh, không chờ hết action.
         _actionCts?.Cancel();
-        _disconnectCts?.Cancel();
-        var reconnectTask = _disconnectTask;
-        if (reconnectTask is { IsCompleted: false })
-        {
-            try { await reconnectTask.WaitAsync(TimeSpan.FromSeconds(2)); }
-            catch (TimeoutException)
-            {
-                _logger.LogWarning("{Serial} could not stop reconnecting within 2s", _config.SerialNumber);
-            }
-            catch (OperationCanceledException) { }
-        }
-
         await DisconnectAsync();
 
         StopTimers();
@@ -74,15 +63,11 @@ public partial class VirtualAgv
 
         _loopCts?.Dispose();
         _loopCts = null;
-        _disconnectCts?.Dispose();
-        _disconnectCts = null;
-        _disconnectTask = null;
         _eventLoopTask = null;
 
         var actionCts = _actionCts;
         ClearMissionState();
         actionCts?.Dispose();
-        _actionHoldBlocking = false;
 
         // Lần khởi động sau cần kênh mới vì kênh cũ đã đóng.
         _commandChannel = CreateCommandChannel();
@@ -92,7 +77,6 @@ public partial class VirtualAgv
 
     private void EnqueueTickOnce(ref int pendingFlag, AgvCommand command)
     {
-        if (_actionHoldBlocking) return;
         if (Interlocked.Exchange(ref pendingFlag, 1) != 0) return;
         if (!_commandChannel.Writer.TryWrite(command))
             Interlocked.Exchange(ref pendingFlag, 0);
@@ -106,7 +90,29 @@ public partial class VirtualAgv
         _movementTimer = null;
         _manualPositionTimer?.Dispose();
         _manualPositionTimer = null;
+        _actionTimer?.Dispose();
+        _actionTimer = null;
+        Interlocked.Exchange(ref _actionTickQueued, 0);
         StopVisualizationTimer();
+    }
+
+    private void EnsureActionTimer()
+    {
+        if (!_isRunning || _disposed || !_actionScheduler.HasPending || _actionTimer != null) return;
+        _actionTickQueued = 0;
+        _actionTimer = new Timer(
+            _ => EnqueueTickOnce(ref _actionTickQueued, ActionTickCmd.Instance),
+            null,
+            TimeSpan.FromMilliseconds(100),
+            TimeSpan.FromMilliseconds(100));
+    }
+
+    private void StopActionTimerIfIdle()
+    {
+        if (_actionScheduler.HasPending) return;
+        _actionTimer?.Dispose();
+        _actionTimer = null;
+        Interlocked.Exchange(ref _actionTickQueued, 0);
     }
 
     public void Dispose()
@@ -118,9 +124,8 @@ public partial class VirtualAgv
         _loopCts?.Dispose();
         _actionCts?.Cancel();
         _actionCts?.Dispose();
-        _disconnectCts?.Cancel();
-        _disconnectCts?.Dispose();
-        DetachMqttHandler();
+        _actionScheduler.Clear();
+        _mqttConnection.Dispose();
         _mqttClient?.Dispose();
 
         _disposed = true;
@@ -168,6 +173,11 @@ public partial class VirtualAgv
             case StatePublishTickCmd s:
                 Interlocked.Exchange(ref _stateTickQueued, 0);
                 await PublishStateAsync(s.Immediate);
+                break;
+
+            case ActionTickCmd:
+                Interlocked.Exchange(ref _actionTickQueued, 0);
+                await AdvanceActionsAsync();
                 break;
 
             case VisualizationTickCmd:

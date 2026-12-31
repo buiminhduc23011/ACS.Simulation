@@ -12,25 +12,38 @@ public partial class VirtualAgv
     private async Task ProcessOrderAsync(Vda5050Order order)
     {
         if (PendingCancel is not null) return;
-        var effectiveOrder = TranslateIncomingOrderMapIds(order);
-        bool isOrderUpdate = _currentOrder != null && _currentOrder.OrderId == effectiveOrder.OrderId;
-        if (isOrderUpdate && effectiveOrder.OrderUpdateId <= _currentOrder!.OrderUpdateId) return;
-        if (_currentOrder != null && !isOrderUpdate && effectiveOrder.OrderUpdateId > 0) return;
-
-        if (isOrderUpdate)
+        if (order == null)
         {
+            await RejectNewOrderAsync("order is null", "");
+            return;
+        }
+
+        bool isSameOrder = _currentOrder != null &&
+            string.Equals(_currentOrder.OrderId, order.OrderId, StringComparison.Ordinal);
+        if (isSameOrder)
+        {
+            if (order.OrderUpdateId <= _currentOrder!.OrderUpdateId) return;
+            if (!OrderValidator.TryValidateNewOrder(order, out var updateReason))
+            {
+                _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId}: {Reason}",
+                    _config.SerialNumber, order.OrderUpdateId, order.OrderId, updateReason);
+                await RequestNewBaseAsync();
+                return;
+            }
             // Nối tuyến không thay token của action đang chạy.
-            await ApplyCompatibilityOrderUpdateAsync(effectiveOrder);
+            await ApplyCompatibilityOrderUpdateAsync(TranslateIncomingOrderMapIds(order));
             return;
         }
 
-        if (effectiveOrder.Nodes.Count == 0)
+        if (!OrderValidator.TryValidateNewOrder(order, out var reason))
         {
-            _logger.LogWarning("{Serial} rejected new order {OrderId}: order has no nodes", _config.SerialNumber, effectiveOrder.OrderId);
-            _currentState.Errors.Add(new VdaError { ErrorType = "orderError", ErrorLevel = "WARNING", ErrorDescription = "Order has no nodes" });
-            await PublishStateAsync(true);
+            await RejectNewOrderAsync(reason, order.OrderId);
             return;
         }
+
+        if (_currentOrder != null && order.OrderUpdateId > 0) return;
+
+        var effectiveOrder = TranslateIncomingOrderMapIds(order);
 
         // Order hợp lệ mới được chấp nhận thì xóa cảnh báo order của lần reject trước.
         _currentState.Errors.RemoveAll(e =>
@@ -48,6 +61,8 @@ public partial class VirtualAgv
         _actionCts?.Cancel();
         _actionCts?.Dispose();
         _actionCts = new CancellationTokenSource();
+        _actionScheduler.Clear();
+        _pendingHardNodeActions.Clear();
         _currentOrder = effectiveOrder;
         _currentNodeIndex = -1;
         StopMovement();
@@ -62,6 +77,19 @@ public partial class VirtualAgv
         await PublishStateAsync(true);
 
         await ExecuteNextNodeAsync();
+    }
+
+    private async Task RejectNewOrderAsync(string reason, string orderId)
+    {
+        _logger.LogWarning("{Serial} rejected new order {OrderId}: {Reason}", _config.SerialNumber, orderId, reason);
+        _currentState.Errors.RemoveAll(e => e.ErrorType.Equals("orderError", StringComparison.OrdinalIgnoreCase));
+        _currentState.Errors.Add(new VdaError
+        {
+            ErrorType = "orderError",
+            ErrorLevel = "WARNING",
+            ErrorDescription = reason
+        });
+        await PublishStateAsync(true);
     }
 
     private Vda5050Order TranslateIncomingOrderMapIds(Vda5050Order order)
@@ -160,8 +188,10 @@ public partial class VirtualAgv
         var previousCursorNode = TryGetCurrentTargetNode(previousOrder);
         var previousOrderCompleted = _currentNodeIndex >= previousOrder.Nodes.Count;
 
-        if (!TryMergeOrderUpdate(previousOrder, order, out var mergedOrder))
+        if (!OrderValidator.TryValidateUpdate(previousOrder, order, out var mergedOrder, out var rejectReason))
         {
+            _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because {Reason}",
+                _config.SerialNumber, order.OrderUpdateId, order.OrderId, rejectReason);
             await RequestNewBaseAsync();
             return;
         }
@@ -187,7 +217,8 @@ public partial class VirtualAgv
 
         SetEdgeActionStates(previousOrder);
 
-        if (_isMoving || !HasReleasedNodeAfterCursor(_currentOrder.Nodes, _currentNodeIndex))
+        if (_isMoving || _actionScheduler.HasPending || _pendingHardNodeActions.Count > 0 ||
+            !HasReleasedNodeAfterCursor(_currentOrder.Nodes, _currentNodeIndex))
         {
             await PublishStateAsync(true);
             return;
@@ -217,20 +248,6 @@ public partial class VirtualAgv
     {
         _currentState.NewBaseRequest = true;
         await PublishStateAsync(true);
-    }
-
-    private bool TryMergeOrderUpdate(
-        Vda5050Order currentOrder,
-        Vda5050Order incomingOrder,
-        out Vda5050Order mergedOrder)
-    {
-        if (!OrderUpdateMerger.TryMerge(currentOrder, incomingOrder, out mergedOrder, out var reason))
-        {
-            _logger.LogWarning("{Serial} rejected update {UpdateId} for {OrderId} because {Reason}",
-                _config.SerialNumber, incomingOrder.OrderUpdateId, incomingOrder.OrderId, reason);
-            return false;
-        }
-        return true;
     }
 
     private Node? TryGetCurrentTargetNode(Vda5050Order order)
@@ -390,7 +407,7 @@ public partial class VirtualAgv
         else
         {
             FinishEdgeActions();
-            await ExecuteNodeActionsAsync(node);
+            if (await StartNodeActionsAsync(node)) return;
             await ExecuteNextNodeAsync();
         }
     }
@@ -404,10 +421,38 @@ public partial class VirtualAgv
              action.ActionType.Equals("lift", StringComparison.OrdinalIgnoreCase) ||
              action.ActionType.Equals("lower", StringComparison.OrdinalIgnoreCase)));
 
-    private async Task ExecuteNodeActionsAsync(Node node)
+    private static bool HasBlockingNodeActions(Node node)
+        => node.Actions != null && node.Actions.Any(ActionBlockingType.IsHard);
+
+    // Đăng ký non-HARD action song song; action HARD chạy tuần tự rồi mới đi tiếp.
+    private async Task<bool> StartNodeActionsAsync(Node node)
     {
-        if (node.Actions == null || node.Actions.Count == 0) return;
-        foreach (var action in node.Actions) await ExecuteActionAsync(action);
+        if (node.Actions == null || node.Actions.Count == 0) return false;
+
+        _pendingHardNodeActions.Clear();
+        foreach (var action in node.Actions.Where(action => !ActionBlockingType.IsHard(action)))
+        {
+            await ScheduleActionAsync(action, onCompleted: null);
+        }
+        foreach (var action in node.Actions.Where(ActionBlockingType.IsHard))
+        {
+            _pendingHardNodeActions.Enqueue(action);
+        }
+
+        if (_pendingHardNodeActions.Count == 0) return false;
+        await ContinueHardNodeActionsAsync();
+        return true;
+    }
+
+    private async Task ContinueHardNodeActionsAsync()
+    {
+        if (_pendingHardNodeActions.Count == 0)
+        {
+            await ExecuteNextNodeAsync();
+            return;
+        }
+        var action = _pendingHardNodeActions.Dequeue();
+        await ScheduleActionAsync(action, ContinueHardNodeActionsAsync);
     }
 
     private Edge? FindOrderEdge(Node startNode, Node endNode)
@@ -417,10 +462,30 @@ public partial class VirtualAgv
         return FindEdgeOccurrence(_currentOrder.Edges, startNode, endNode);
     }
 
+    private bool IsDuplicateInstantAction(VdaAction action)
+    {
+        if (string.IsNullOrWhiteSpace(action.ActionId)) return false;
+        if (_processedInstantActionIds.Contains(action.ActionId)) return true;
+        _processedInstantActionIds.Add(action.ActionId);
+        _processedInstantActionOrder.Enqueue(action.ActionId);
+        while (_processedInstantActionOrder.Count > 512)
+        {
+            var oldest = _processedInstantActionOrder.Dequeue();
+            _processedInstantActionIds.Remove(oldest);
+        }
+        return false;
+    }
+
     private async Task ProcessInstantActionsAsync(Vda5050InstantActions instantActions)
     {
         foreach (var action in instantActions.Actions)
         {
+            // ACS có thể resend instantAction; actionId đã xử lý thì không chạy lại.
+            if (IsDuplicateInstantAction(action))
+            {
+                _logger.LogDebug("{Serial} skipped duplicate instant action {ActionId}", _config.SerialNumber, action.ActionId);
+                continue;
+            }
             var normalizedActionType = NormalizeInstantActionType(action.ActionType);
             if (normalizedActionType == InstantActionType.CancelOrder && (PendingCancel is not null || IsRepeatCancel(action))) continue;
 
@@ -715,6 +780,9 @@ public partial class VirtualAgv
         _pauseLatched = false;
         _currentState.Paused = false;
         _currentState.ActionStates.Clear();
+        _actionScheduler.Clear();
+        _pendingHardNodeActions.Clear();
+        StopActionTimerIfIdle();
         _actionCts?.Cancel();
         _actionCts = null;
     }
@@ -732,6 +800,10 @@ public partial class VirtualAgv
 
     private bool IsManualOperatingMode() =>
         string.Equals(_currentState.OperatingMode, "MANUAL", StringComparison.OrdinalIgnoreCase);
+
+    // MQTT callback đọc snapshot thay vì state actor đang sửa.
+    private bool IsManualOperatingModeFromSnapshot() =>
+        string.Equals(_snapshot?.OperatingMode, "MANUAL", StringComparison.OrdinalIgnoreCase);
 
     private async Task<bool> SetOperatingModeInternalAsync(string mode)
     {
@@ -768,11 +840,14 @@ public partial class VirtualAgv
 
     private async Task TryResumeMovementAsync()
     {
-        if (_currentOrder is null || _currentNodeIndex < 0 || HasRunningNodeLoadAction()) return;
+        if (_currentOrder is null || _currentNodeIndex < 0) return;
+        if (_currentNodeIndex >= _currentOrder.Nodes.Count) return;
+        if (HasRunningNodeLoadAction() || _pendingHardNodeActions.Count > 0) return;
+        if (_pendingCancelIsActive()) return;
         if (_pauseLatched || _currentState.Paused || _currentState.Errors.Count > 0) return;
         if (_currentState.SafetyState?.EStop is not (null or "NONE")) return;
         var distance = Math.Abs(_targetX - _currentX) + Math.Abs(_targetY - _currentY);
-        if (_isMoving || PendingCancel is not null || (_currentNodeIndex < _currentOrder.Nodes.Count && distance > _movementConfig.Tolerance))
+        if (_isMoving || PendingCancel is not null || distance > _movementConfig.Tolerance)
         {
             _isMoving = true;
             _currentState.Driving = true;
@@ -781,4 +856,6 @@ public partial class VirtualAgv
         }
         await ExecuteNextNodeAsync();
     }
+
+    private bool _pendingCancelIsActive() => PendingCancel is not null && !_config.CancelOrder.StopAtNextNode;
 }

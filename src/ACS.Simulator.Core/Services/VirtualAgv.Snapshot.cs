@@ -51,8 +51,34 @@ public partial class VirtualAgv
             LoadStateDelayMs: _actionsConfig.LoadStateDelayMs,
             FullChargeHours: _batteryConfig.FullChargeHours,
             ContinuousOperatingHours: _batteryConfig.ContinuousOperatingHours,
-            OrderEchoDelaySeconds: _orderEchoDelaySeconds,
-            ActiveNotification: ActiveNotification);
+            OrderEchoDelaySeconds: OrderEchoDelaySeconds,
+            ActiveNotification: ActiveNotification,
+            CurrentNodeId: ResolveCurrentNodeId(),
+            CurrentNodeSequenceId: ResolveCurrentNodeSequenceId(),
+            CurrentActionId: ResolveCurrentAction()?.ActionId,
+            CurrentActionType: ResolveCurrentAction()?.ActionType,
+            CurrentActionStatus: ResolveCurrentAction()?.ActionStatus,
+            StateUpdatedAtUtc: _timeProvider.GetUtcNow().UtcDateTime);
+    }
+
+    private string ResolveCurrentNodeId()
+    {
+        if (_currentOrder != null && _currentNodeIndex >= 0 && _currentNodeIndex < _currentOrder.Nodes.Count)
+            return _currentOrder.Nodes[_currentNodeIndex].NodeId ?? string.Empty;
+        return _currentState.LastNodeId ?? string.Empty;
+    }
+
+    private int ResolveCurrentNodeSequenceId()
+    {
+        if (_currentOrder != null && _currentNodeIndex >= 0 && _currentNodeIndex < _currentOrder.Nodes.Count)
+            return _currentOrder.Nodes[_currentNodeIndex].SequenceId;
+        return _currentState.LastNodeSequenceId;
+    }
+
+    private ActionState? ResolveCurrentAction()
+    {
+        return _currentState.ActionStates.LastOrDefault(a => a.ActionStatus is "RUNNING" or "WAITING" or "INITIALIZING" or "PAUSED")
+            ?? _currentState.ActionStates.LastOrDefault();
     }
 
     private void RefreshSnapshot() => _snapshot = CaptureSnapshot();

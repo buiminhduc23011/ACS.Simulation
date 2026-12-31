@@ -24,4 +24,13 @@ public class MapsController : ControllerBase
         if (nodes == null) return NotFound();
         return Ok(nodes);
     }
+
+    /// <summary>Node + edge graph của map đã load (Live Map read-only).</summary>
+    [HttpGet("{mapId}/graph")]
+    public ActionResult<SimMapGraphDto> GetGraph(string mapId)
+    {
+        var graph = _sim.GetMapGraph(mapId);
+        if (graph == null) return NotFound();
+        return Ok(graph);
+    }
 }
