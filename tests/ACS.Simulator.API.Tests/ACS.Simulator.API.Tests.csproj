@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\ACS.Simulator.Core\ACS.Simulator.Core.csproj" />
+    <ProjectReference Include="..\..\src\ACS.Simulator.API\ACS.Simulator.API.csproj" />
   </ItemGroup>
 
 </Project>

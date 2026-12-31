@@ -147,6 +147,27 @@ public sealed class VirtualAgvActionTests
     }
 
     [Fact]
+    public async Task ConfigAndHoldFlags_WhenStopped_UpdateSnapshotImmediately()
+    {
+        var agv = CreateAgv();
+        agv.SetHoldActions(true);
+        agv.SetOrderEchoDelay(12);
+        agv.SetMotionConfig(2.5, 1.2, 1.1);
+        var snapshot = agv.GetSnapshot();
+
+        Assert.True(snapshot.IsHoldingActions);
+        Assert.Equal(12, snapshot.OrderEchoDelaySeconds);
+        Assert.Equal(2.5, snapshot.MaxSpeed);
+        Assert.Equal(1.2, snapshot.Acceleration);
+        Assert.Equal(1.1, snapshot.Deceleration);
+
+        var modeChanged = await agv.SetOperatingModeAsync("MANUAL");
+        Assert.True(modeChanged);
+        Assert.Equal("MANUAL", agv.GetSnapshot().OperatingMode);
+        await Task.CompletedTask;
+    }
+
+    [Fact]
     public async Task Snapshot_IsImmutableCloneOfState()
     {
         var agv = CreateAgv();

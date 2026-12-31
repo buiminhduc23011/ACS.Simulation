@@ -17,8 +17,7 @@ namespace ACS.Simulator.API.Services.Pump;
 /// </summary>
 public sealed class PumpService
 {
-    public const string ApiKeyHeader = "X-ACS-API-Key";
-    private const string IntegrationApiPath = "/api/integration/v1";
+    public const string ApiKeyHeader = PumpAcsClient.ApiKeyHeader;
     private const int MaxEvents = 50;
 
     // Chu kỳ tối thiểu: cho phép tới 1s (mặc định 15s theo cache ACS).
@@ -36,13 +35,12 @@ public sealed class PumpService
 
     private static readonly string[] TerminalStateNames =
         ["Completed", "Failed", "Cancelled", "Canceled", "Timeout", "NotFound"];
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
-
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<PumpService> _logger;
     private readonly SimulatorConfig _simulatorConfig;
     private readonly IConfiguration _configuration;
-    private readonly string _stateFile;
+    private readonly PumpAcsClient _acsClient = new();
+    private readonly PumpStateStore _stateStore;
     private readonly object _gate = new();
     private CancellationTokenSource _wakeup = new();
 
@@ -86,8 +84,7 @@ public sealed class PumpService
         _logger = logger;
         _simulatorConfig = simulatorConfig;
         _configuration = configuration;
-        _stateFile = Path.Combine(AppContext.BaseDirectory, "data", "pump-state.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(_stateFile)!);
+        _stateStore = new PumpStateStore();
         Load();
     }
 
@@ -352,47 +349,26 @@ public sealed class PumpService
         var client = _httpClientFactory.CreateClient("PumpAcs");
         await WaitForRateSlotAsync(cancellationToken);
         RecordRequest();
-        using var request = NewRequest(HttpMethod.Get, $"{baseUrl}{IntegrationApiPath}/workflows", apiKey);
-        HttpResponseMessage response;
         try
         {
-            response = await client.SendAsync(request, cancellationToken);
+            return await _acsClient.ListWorkflowsAsync(client, baseUrl, apiKey, cancellationToken);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (PumpRetryableException ex)
         {
-            NoteRetryable(null, "list workflows timeout");
-            throw new InvalidOperationException("ACS request timeout, thử lại sau");
+            NoteRetryable(ex.RetryAfterMs, ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase) ? "list workflows timeout" : $"list workflows: {ex.Message}");
+            throw new InvalidOperationException(ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase)
+                ? "ACS request timeout, thử lại sau"
+                : $"Không kết nối được ACS: {ex.Message}");
         }
-        catch (HttpRequestException ex)
+        catch (PumpAuthException ex)
         {
-            NoteRetryable(null, $"list workflows: {Shorten(ex.Message)}");
-            throw new InvalidOperationException($"Không kết nối được ACS: {Shorten(ex.Message)}");
+            NoteAuth(ex.Message);
+            throw new InvalidOperationException("API key không hợp lệ (401/403). Cập nhật key mới.");
         }
-        using (response)
+        catch (InvalidOperationException)
         {
-            if (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden)
-            {
-                NoteAuth($"list workflows {(int)response.StatusCode}");
-                throw new InvalidOperationException("API key không hợp lệ (401/403). Cập nhật key mới.");
-            }
-            if (response.StatusCode == (HttpStatusCode)429 || (int)response.StatusCode >= 500)
-            {
-                NoteRetryable(GetRetryAfterMs(response), $"list workflows {(int)response.StatusCode}");
-                throw new InvalidOperationException($"ACS quá tải ({(int)response.StatusCode}), thử lại sau");
-            }
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
-            if (!response.IsSuccessStatusCode)
-            {
-                RecordError();
-                throw new InvalidOperationException($"ACS returned {(int)response.StatusCode}: {Shorten(body)}");
-            }
-            var workflows = new List<WorkflowSummary>();
-            foreach (var item in JsonDocument.Parse(body).RootElement.EnumerateArray())
-            {
-                if (TryGetProperty(item, "id", out var id) && TryGetProperty(item, "name", out var name))
-                    workflows.Add(new WorkflowSummary(id.GetInt32(), name.GetString() ?? ""));
-            }
-            return workflows;
+            RecordError();
+            throw;
         }
     }
 
@@ -578,49 +554,34 @@ public sealed class PumpService
         var client = _httpClientFactory.CreateClient("PumpAcs");
         await WaitForRateSlotAsync(cancellationToken);
         RecordRequest();
-        using var request = NewRequest(HttpMethod.Post, $"{baseUrl}{IntegrationApiPath}/workflows/transactions/{transactionId}/cancel", apiKey);
-        request.Content = new StringContent("{\"reason\":\"Cancelled from simulator pump\"}", System.Text.Encoding.UTF8, "application/json");
-        HttpResponseMessage response;
         try
         {
-            response = await client.SendAsync(request, cancellationToken);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            NoteRetryable(null, "cancel timeout");
-            throw new InvalidOperationException("ACS request timeout, thử lại sau");
-        }
-        catch (HttpRequestException ex)
-        {
-            NoteRetryable(null, $"cancel: {Shorten(ex.Message)}");
-            throw new InvalidOperationException($"Không kết nối được ACS: {Shorten(ex.Message)}");
-        }
-        using (response)
-        {
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
-            if (response.StatusCode == HttpStatusCode.NotFound)
-            {
-                MarkTransactionTerminal(transactionId, "Cancelled");
-                return body;
-            }
-            if (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden)
-            {
-                NoteAuth($"cancel {(int)response.StatusCode}");
-                throw new InvalidOperationException("API key không hợp lệ (401/403). Cập nhật key mới.");
-            }
-            if (response.StatusCode == (HttpStatusCode)429 || (int)response.StatusCode >= 500)
-            {
-                NoteRetryable(GetRetryAfterMs(response), $"cancel {(int)response.StatusCode}");
-                throw new InvalidOperationException($"ACS quá tải ({(int)response.StatusCode}), thử lại sau");
-            }
-            if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.Accepted)
-            {
-                RecordError();
-                throw new InvalidOperationException($"cancel failed {(int)response.StatusCode}: {Shorten(body)}");
-            }
+            var body = await _acsClient.CancelTransactionAsync(client, baseUrl, apiKey, transactionId, cancellationToken);
             MarkTransactionTerminal(transactionId, "Cancelled");
             _logger.LogInformation("Pump cancelled transaction {TransactionId}", transactionId);
             return body;
+        }
+        catch (PumpNotFoundException)
+        {
+            MarkTransactionTerminal(transactionId, "Cancelled");
+            return "";
+        }
+        catch (PumpRetryableException ex)
+        {
+            NoteRetryable(ex.RetryAfterMs, ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase) ? "cancel timeout" : $"cancel: {ex.Message}");
+            throw new InvalidOperationException(ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase)
+                ? "ACS request timeout, thử lại sau"
+                : $"Không kết nối được ACS: {ex.Message}");
+        }
+        catch (PumpAuthException ex)
+        {
+            NoteAuth(ex.Message);
+            throw new InvalidOperationException("API key không hợp lệ (401/403). Cập nhật key mới.");
+        }
+        catch (InvalidOperationException)
+        {
+            RecordError();
+            throw;
         }
     }
 
@@ -628,51 +589,19 @@ public sealed class PumpService
     {
         await WaitForRateSlotAsync(cancellationToken);
         RecordRequest();
-        using var request = NewRequest(HttpMethod.Get, $"{baseUrl}{IntegrationApiPath}/health", apiKey);
-        HttpResponseMessage response;
-        try
+        var (reachable, version) = await _acsClient.CheckHealthAsync(client, baseUrl, apiKey, cancellationToken);
+        bool changed;
+        lock (_gate)
         {
-            response = await client.SendAsync(request, cancellationToken);
+            changed = _acsReachable != reachable;
+            _acsReachable = reachable;
+            _acsVersion = version;
+            if (!reachable)
+                UpdateAllRuntimeNotesLocked("ACS không kết nối được");
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new PumpRetryableException("ACS health timeout", null);
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new PumpRetryableException($"ACS health: {Shorten(ex.Message)}", null);
-        }
-        using (response)
-        {
-            if (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden)
-                throw new PumpAuthException($"health {(int)response.StatusCode}");
-            if (response.StatusCode == (HttpStatusCode)429 || (int)response.StatusCode >= 500)
-                throw new PumpRetryableException($"health {(int)response.StatusCode}", GetRetryAfterMs(response));
-            var reachable = response.IsSuccessStatusCode;
-            string? version = null;
-            if (reachable)
-            {
-                var body = await response.Content.ReadAsStringAsync(cancellationToken);
-                try
-                {
-                    if (TryGetProperty(JsonDocument.Parse(body).RootElement, "version", out var v))
-                        version = v.GetString();
-                }
-                catch { }
-            }
-            bool changed;
-            lock (_gate)
-            {
-                changed = _acsReachable != reachable;
-                _acsReachable = reachable;
-                _acsVersion = version;
-                if (!reachable)
-                    UpdateAllRuntimeNotesLocked("ACS không kết nối được");
-            }
-            if (changed)
-                AddEvent(reachable ? "ACS reachable: ON" : "ACS không kết nối được — chờ tick sau");
-            return reachable;
-        }
+        if (changed)
+            AddEvent(reachable ? "ACS reachable: ON" : "ACS không kết nối được — chờ tick sau");
+        return reachable;
     }
 
     private sealed class TickOutcome
@@ -712,10 +641,10 @@ public sealed class PumpService
             if (txId <= 0)
                 return;
             RecordRequest();
-            TxInfo tx;
+            PumpTransactionInfo tx;
             try
             {
-                tx = await GetTransactionAsync(client, baseUrl, apiKey, txId, cancellationToken);
+                tx = await _acsClient.GetTransactionAsync(client, baseUrl, apiKey, txId, cancellationToken);
             }
             catch (PumpNotFoundException)
             {
@@ -801,7 +730,7 @@ public sealed class PumpService
         StartedWorkflow started;
         try
         {
-            started = await StartWorkflowAsync(client, baseUrl, apiKey, workflowId, correlationId, cancellationToken);
+            started = await _acsClient.StartWorkflowAsync(client, baseUrl, apiKey, workflowId, correlationId, cancellationToken);
         }
         catch (PumpAuthException ex)
         {
@@ -887,93 +816,6 @@ public sealed class PumpService
         }
     }
 
-    private sealed record TxInfo(string? State, int? StateCode, string? PendingReason, string? AgvName, bool? CommandAccepted, bool Busy);
-
-    // GET trạng thái transaction — endpoint duy nhất dùng để poll (không dùng fleet/AGV).
-    // 404 coi như đã kết thúc → gỡ khỏi poll, tick sẽ start bù nếu còn thiếu target.
-    private static async Task<TxInfo> GetTransactionAsync(
-        HttpClient client, string baseUrl, string apiKey, long transactionId, CancellationToken cancellationToken)
-    {
-        using var request = NewRequest(HttpMethod.Get, $"{baseUrl}{IntegrationApiPath}/workflows/transactions/{transactionId}", apiKey);
-        HttpResponseMessage response;
-        try
-        {
-            response = await client.SendAsync(request, cancellationToken);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new PumpRetryableException($"check tx {transactionId} timeout", null);
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new PumpRetryableException($"check tx {transactionId}: {Shorten(ex.Message)}", null);
-        }
-        using (response)
-        {
-            if (response.StatusCode == HttpStatusCode.NotFound)
-                throw new PumpNotFoundException();
-            if (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden)
-                throw new PumpAuthException($"check tx {transactionId} {(int)response.StatusCode}");
-            if (response.StatusCode == (HttpStatusCode)429 || (int)response.StatusCode >= 500)
-                throw new PumpRetryableException($"check tx {transactionId} {(int)response.StatusCode}", GetRetryAfterMs(response));
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
-            if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"check tx {transactionId} failed {(int)response.StatusCode}: {Shorten(body)}");
-            var json = JsonDocument.Parse(body).RootElement;
-            var state = TryGetProperty(json, "state", out var s) ? s.GetString() : null;
-            int? stateCode = TryGetProperty(json, "stateCode", out var sc) && sc.ValueKind == JsonValueKind.Number ? sc.GetInt32() : null;
-            var pendingReason = TryGetProperty(json, "pendingReason", out var pr) && pr.ValueKind == JsonValueKind.String ? pr.GetString() : null;
-            var agvName = TryGetProperty(json, "agvName", out var an) && an.ValueKind == JsonValueKind.String ? an.GetString() : null;
-            bool? commandAccepted = TryGetProperty(json, "commandAccepted", out var ca) && ca.ValueKind is JsonValueKind.True or JsonValueKind.False ? ca.GetBoolean() : null;
-            // Busy theo stateCode mới (1 Pending, 2 Running); fallback chuỗi cho ACS cũ.
-            var busy = stateCode is 1 or 2 || state is "Pending" or "Created" or "Running";
-            return new TxInfo(state, stateCode, pendingReason, agvName, commandAccepted, busy);
-        }
-    }
-
-    // POST start 1 instance mới, không gán AGV; correlationId giúp retry idempotent (ACS dedupe).
-    private static async Task<StartedWorkflow> StartWorkflowAsync(
-        HttpClient client, string baseUrl, string apiKey, int workflowId, string correlationId, CancellationToken cancellationToken)
-    {
-        using var request = NewRequest(HttpMethod.Post, $"{baseUrl}{IntegrationApiPath}/workflows/{workflowId}/start", apiKey);
-        request.Content = new StringContent($"{{\"correlationId\":\"{correlationId}\"}}", System.Text.Encoding.UTF8, "application/json");
-        HttpResponseMessage response;
-        try
-        {
-            response = await client.SendAsync(request, cancellationToken);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new PumpRetryableException($"start wf {workflowId} timeout", null);
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new PumpRetryableException($"start wf {workflowId}: {Shorten(ex.Message)}", null);
-        }
-        using (response)
-        {
-            if (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden)
-                throw new PumpAuthException($"start wf {workflowId} {(int)response.StatusCode}");
-            if (response.StatusCode == (HttpStatusCode)429 || (int)response.StatusCode >= 500)
-                throw new PumpRetryableException($"start wf {workflowId} {(int)response.StatusCode}", GetRetryAfterMs(response));
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
-            if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"start failed {(int)response.StatusCode}: {Shorten(body)}");
-            var json = JsonDocument.Parse(body).RootElement;
-            var txId = TryGetProperty(json, "transactionId", out var tx) ? tx.GetInt64() : 0L;
-            var status = TryGetProperty(json, "status", out var st) ? st.GetString() ?? "?" : "?";
-            if (txId <= 0) throw new InvalidOperationException("start response missing transactionId");
-            return new StartedWorkflow(txId, status);
-        }
-    }
-
-    private static HttpRequestMessage NewRequest(HttpMethod method, string url, string apiKey)
-    {
-        var request = new HttpRequestMessage(method, url);
-        request.Headers.TryAddWithoutValidation(ApiKeyHeader, apiKey);
-        return request;
-    }
-
     private static bool IsBusy(WorkflowRuntime r)
         => r.LastStateCode is 1 or 2 || r.LastState is "Pending" or "Created" or "Running";
 
@@ -1005,25 +847,6 @@ public sealed class PumpService
         var p = Math.Clamp(percent, 0, 50) / 100.0;
         var factor = 1.0 + (Random.Shared.NextDouble() * 2.0 - 1.0) * p;
         return Math.Max(0, (int)(baseMs * factor));
-    }
-
-    private static int? GetRetryAfterMs(HttpResponseMessage response)
-    {
-        try
-        {
-            var retryAfter = response.Headers.RetryAfter;
-            if (retryAfter is null)
-                return null;
-            if (retryAfter.Delta.HasValue)
-                return Math.Max(0, (int)retryAfter.Delta.Value.TotalMilliseconds);
-            if (retryAfter.Date.HasValue)
-            {
-                var ms = (retryAfter.Date.Value - DateTimeOffset.UtcNow).TotalMilliseconds;
-                return ms > 0 ? (int)ms : 0;
-            }
-        }
-        catch { }
-        return null;
     }
 
     // ---- Backoff / auth / skip (ghi event 1 lần, không spam) ----
@@ -1232,7 +1055,7 @@ public sealed class PumpService
             runtimes = new Dictionary<int, WorkflowRuntime>(_runtimes);
             retired = new Dictionary<int, int>(_retiredSeq);
         }
-        var state = new PersistedState
+        _stateStore.Save(new PumpPersistedState
         {
             BaseUrl = baseUrl,
             ApiKey = apiKey,
@@ -1247,27 +1070,14 @@ public sealed class PumpService
             LastPickedId = lastPicked,
             Runtimes = runtimes,
             RetiredSeq = retired
-        };
-        try
-        {
-            var json = JsonSerializer.Serialize(state, JsonOptions);
-            var tempFile = _stateFile + ".tmp";
-            File.WriteAllText(tempFile, json);
-            File.Move(tempFile, _stateFile, overwrite: true);
-        }
-        catch
-        {
-            // Lỗi ghi file không được chặn pump.
-        }
+        });
     }
 
     private void Load()
     {
         try
         {
-            if (!File.Exists(_stateFile))
-                return;
-            var state = JsonSerializer.Deserialize<PersistedState>(File.ReadAllText(_stateFile));
+            var state = _stateStore.Load();
             if (state is null)
                 return;
             _baseUrlOverride = state.BaseUrl;
@@ -1315,49 +1125,6 @@ public sealed class PumpService
         }
     }
 
-    private static bool TryGetProperty(JsonElement element, string name, out JsonElement value)
-    {
-        foreach (var property in element.EnumerateObject())
-        {
-            if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
-            {
-                value = property.Value;
-                return true;
-            }
-        }
-        value = default;
-        return false;
-    }
-
     private static string Shorten(string? text)
         => string.IsNullOrWhiteSpace(text) ? "" : text.Length <= 160 ? text : text[..160];
-
-    private sealed class PumpRetryableException(string message, int? retryAfterMs) : Exception(message)
-    {
-        public int? RetryAfterMs { get; } = retryAfterMs;
-    }
-
-    private sealed class PumpAuthException(string message) : Exception(message);
-
-    private sealed class PumpNotFoundException : Exception;
-
-    // Schema khớp acs-pump.json cũ để file state migrate drop-in (field mới optional).
-    private sealed class PersistedState
-    {
-        public string? BaseUrl { get; set; }
-        public string ApiKey { get; set; } = "";
-        public int IntervalSeconds { get; set; } = DefaultIntervalSeconds;
-        public int? JitterPercent { get; set; }
-        public int? MaxConcurrentRequests { get; set; }
-        public int? MaxRequestsPerSecond { get; set; }
-        public int? WarnRequestsPerMinute { get; set; }
-        public int TargetRunning { get; set; } = 5;
-        public bool Enabled { get; set; }
-        public List<int> WorkflowIds { get; set; } = [];
-        public int LastPickedId { get; set; }
-        public Dictionary<int, WorkflowRuntime> Runtimes { get; set; } = new();
-        public Dictionary<int, int> RetiredSeq { get; set; } = new();
-    }
 }
-
-public sealed record StartedWorkflow(long TransactionId, string Status);

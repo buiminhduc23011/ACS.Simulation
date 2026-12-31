@@ -31,4 +31,8 @@
     <ProjectReference Include="..\ACS.Simulator.Core\ACS.Simulator.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="ACS.Simulator.API.Tests" />
+  </ItemGroup>
+
 </Project>

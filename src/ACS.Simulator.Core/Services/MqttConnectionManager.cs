@@ -11,9 +11,6 @@ namespace ACS.Simulator.API.Core.Services;
 /// <summary>Quản lý kết nối MQTT: connect/subscribe/disconnect và auto-reconnect backoff.</summary>
 public sealed class MqttConnectionManager : IDisposable
 {
-    private static readonly TimeSpan InitialBackoff = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(30);
-
     private readonly IMqttClient _mqttClient;
     private readonly AgvConfiguration _config;
     private readonly MqttBrokerConfig _mqttConfig;
@@ -198,7 +195,7 @@ public sealed class MqttConnectionManager : IDisposable
             var cts = new CancellationTokenSource();
             _reconnectCts = cts;
             // Không chặn MQTT callback: reconnect chạy nền.
-            _reconnectTask = Task.Run(() => ReconnectWithBackoffAsync(InitialBackoff, cts.Token));
+            _reconnectTask = Task.Run(() => ReconnectWithBackoffAsync(MqttReconnectBackoff.Initial, cts.Token));
         }
     }
 
@@ -227,9 +224,7 @@ public sealed class MqttConnectionManager : IDisposable
                     _config.SerialNumber, delay.TotalSeconds);
             }
 
-            delay = delay <= TimeSpan.Zero
-                ? InitialBackoff
-                : TimeSpan.FromSeconds(Math.Min(MaxBackoff.TotalSeconds, delay.TotalSeconds * 2));
+            delay = MqttReconnectBackoff.Next(delay);
         }
     }
 
