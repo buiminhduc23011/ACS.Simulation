@@ -21,26 +21,31 @@ if ($LASTEXITCODE -ne 0) { throw "Could not clean remote staging directory!" }
 scp -r -o BatchMode=yes "$distPath" home-server:/tmp/simulator-update
 if ($LASTEXITCODE -ne 0) { throw "SCP transfer failed!" }
 
-# 3. Apply changes via SSH
+# 3. Apply changes via SSH (không cần sudo: service chạy user ducne + Restart=always)
 Write-Host "`n[3/3] Installing and restarting service on home-server..." -ForegroundColor Yellow
-$password = "66668888"
-$sshCommand = @"
-echo '$password' | sudo -S systemctl stop acs-simulator
-echo '$password' | sudo -S cp -r /home/ducne/acs-simulator/dist-simulator/server/data /tmp/simulator-data-backup || true
-echo '$password' | sudo -S rm -rf /home/ducne/acs-simulator/dist-simulator
-echo '$password' | sudo -S mv /tmp/simulator-update /home/ducne/acs-simulator/dist-simulator
-echo '$password' | sudo -S cp -r /tmp/simulator-data-backup /home/ducne/acs-simulator/dist-simulator/server/data || true
-echo '$password' | sudo -S rm -rf /tmp/simulator-data-backup
-echo '$password' | sudo -S chmod +x /home/ducne/acs-simulator/dist-simulator/server/ACS.Simulator.API
-echo '$password' | sudo -S chown -R ducne:ducne /home/ducne/acs-simulator/dist-simulator
-echo '$password' | sudo -S systemctl start acs-simulator
-echo '$password' | sudo -S systemctl status acs-simulator --no-pager
-"@
+$sshCommand = @'
+set -e
+cd /home/ducne/acs-simulator
+STAMP=$(date +%Y%m%d-%H%M%S)
+rm -rf dist-simulator.new
+cp -a /tmp/simulator-update dist-simulator.new
+mkdir -p dist-simulator.new/server/data
+cp -a dist-simulator/server/data/. dist-simulator.new/server/data/
+chmod +x dist-simulator.new/server/ACS.Simulator.API
+mv dist-simulator dist-simulator.old-$STAMP
+mv dist-simulator.new dist-simulator
+PID=$(pgrep -f "/home/ducne/acs-simulator/dist-simulator/server/ACS.Simulator.API" | head -n1 || true)
+if [ -n "$PID" ]; then kill "$PID"; fi
+sleep 8
+systemctl status acs-simulator --no-pager | head -n 6
+curl -fsS http://127.0.0.1:9060/api/pump/state > /dev/null
+echo "API OK, backup=dist-simulator.old-$STAMP"
+'@
 $cleanSshCommand = $sshCommand.Replace("`r", "")
-& ssh home-server $cleanSshCommand
+& ssh -o BatchMode=yes home-server $cleanSshCommand
 
 if ($LASTEXITCODE -eq 0) {
     Write-Host "`nSuccessfully updated and restarted ACS Simulator on home-server!" -ForegroundColor Green
 } else {
-    Write-Host "`nFailed to restart the simulator on home-server." -ForegroundColor Red
+    throw "Failed to restart the simulator on home-server."
 }
