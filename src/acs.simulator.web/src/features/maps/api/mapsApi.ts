@@ -12,4 +12,8 @@ export const mapsApi = {
     const res = await apiClient.get<ISimMapGraph>(ENDPOINTS.maps.graph(mapId));
     return res.data;
   },
+  async reloadMaps(): Promise<{ loaded: number; error?: string | null; maps: ISimMapInfo[] }> {
+    const res = await apiClient.post<{ loaded: number; error?: string | null; maps: ISimMapInfo[] }>(ENDPOINTS.maps.reload);
+    return res.data;
+  },
 };

@@ -12,10 +12,12 @@ public sealed class SimulatorMapGraphLoaderService : BackgroundService
         PropertyNameCaseInsensitive = true
     };
 
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly SimulatorService _simulator;
     private readonly SimulatorConfig _config;
     private readonly ILogger<SimulatorMapGraphLoaderService> _logger;
+    private readonly SemaphoreSlim _reloadLock = new(1, 1);
 
     public SimulatorMapGraphLoaderService(
         IHttpClientFactory httpClientFactory,
@@ -37,7 +39,10 @@ public sealed class SimulatorMapGraphLoaderService : BackgroundService
         {
             try
             {
-                if (await TryLoadAllMapsAsync(stoppingToken)) return;
+                var result = await ReloadAsync(stoppingToken);
+                if (result.Loaded > 0) return;
+                if (result.Error != null && attempt == 6)
+                    _logger.LogWarning("Failed to load maps from ACS: {Error}", result.Error);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -55,36 +60,65 @@ public sealed class SimulatorMapGraphLoaderService : BackgroundService
         }
     }
 
-    private async Task<bool> TryLoadAllMapsAsync(CancellationToken stoppingToken)
+    /// <summary>Load/reload toàn bộ map từ ACS base URL hiện tại; dùng cho startup và nút Reload maps.</summary>
+    public async Task<MapReloadResult> ReloadAsync(CancellationToken cancellationToken = default)
     {
-        var http = _httpClientFactory.CreateClient("AcsApi");
-        var baseUrl = _config.AcsApiBaseUrl.TrimEnd('/');
-        var mapsUrl = $"{baseUrl}/api/maps";
-        var maps = await http.GetFromJsonAsync<List<SimMapSummaryDto>>(mapsUrl, JsonOptions, stoppingToken);
-        if (maps is not { Count: > 0 }) return false;
+        var baseUrl = _config.AcsApiBaseUrl?.TrimEnd('/');
+        if (string.IsNullOrWhiteSpace(baseUrl))
+            return new MapReloadResult(0, "ACS API base URL is empty");
 
-        var loaded = 0;
-        foreach (var map in maps)
+        await _reloadLock.WaitAsync(cancellationToken);
+        try
         {
-            stoppingToken.ThrowIfCancellationRequested();
-            var mapId = !string.IsNullOrWhiteSpace(map.MapId) ? map.MapId : map.Id.ToString();
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(RequestTimeout);
             try
             {
-                var detailUrl = $"{mapsUrl}/{Uri.EscapeDataString(mapId)}";
-                var detail = await http.GetFromJsonAsync<SimMapDetailDto>(detailUrl, JsonOptions, stoppingToken);
-                if (detail is null) continue;
+                var http = _httpClientFactory.CreateClient("AcsApi");
+                var mapsUrl = $"{baseUrl}/api/maps";
+                var maps = await http.GetFromJsonAsync<List<SimMapSummaryDto>>(mapsUrl, JsonOptions, timeoutCts.Token);
+                if (maps is not { Count: > 0 })
+                    return new MapReloadResult(0, $"ACS returned no maps at {baseUrl}/api/maps");
 
-                var graph = SimMapGraph.Build(detail);
-                if (loaded == 0) _simulator.SetMapGraph(graph);
-                else _simulator.AddMapGraph(graph);
-                loaded++;
+                var graphs = new List<SimMapGraph>();
+                foreach (var map in maps)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var mapId = !string.IsNullOrWhiteSpace(map.MapId) ? map.MapId : map.Id.ToString();
+                    try
+                    {
+                        var detailUrl = $"{mapsUrl}/{Uri.EscapeDataString(mapId)}";
+                        var detail = await http.GetFromJsonAsync<SimMapDetailDto>(detailUrl, JsonOptions, timeoutCts.Token);
+                        if (detail is null) continue;
+                        graphs.Add(SimMapGraph.Build(detail));
+                    }
+                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        _logger.LogWarning("Failed to load map {MapId}: {Error}", mapId, ex.Message);
+                    }
+                }
+
+                if (graphs.Count == 0)
+                    return new MapReloadResult(0, $"ACS returned no map details at {baseUrl}/api/maps");
+
+                _simulator.ReplaceMapGraphs(graphs);
+                _logger.LogInformation("Loaded {Count} map graph(s) from ACS at {BaseUrl}", graphs.Count, baseUrl);
+                return new MapReloadResult(graphs.Count, null);
             }
-            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "Failed to load map {MapId}", mapId);
+                return new MapReloadResult(0, $"ACS request timeout at {baseUrl}");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return new MapReloadResult(0, $"Cannot load maps from {baseUrl}: {ex.Message}");
             }
         }
-
-        return loaded > 0;
+        finally
+        {
+            _reloadLock.Release();
+        }
     }
 }
+
+public sealed record MapReloadResult(int Loaded, string? Error);

@@ -34,7 +34,8 @@ try
     builder.Services.AddSingleton<FleetPersistenceService>();
     builder.Services.AddSingleton<SimulatorService>();
     builder.Services.AddHostedService<SimulatorBroadcastService>();
-    builder.Services.AddHostedService<SimulatorMapGraphLoaderService>();
+    builder.Services.AddSingleton<SimulatorMapGraphLoaderService>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<SimulatorMapGraphLoaderService>());
 
     // Workflow pump — giữ số transaction running mục tiêu trên ACS.
     builder.Services.AddSingleton<ACS.Simulator.API.Services.Pump.PumpService>();

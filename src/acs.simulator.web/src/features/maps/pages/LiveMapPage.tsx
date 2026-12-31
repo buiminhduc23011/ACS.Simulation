@@ -33,6 +33,7 @@ export const LiveMapPage: React.FC = () => {
   const [mapId, setMapId] = useState<string | undefined>();
   const [graph, setGraph] = useState<ISimMapGraph | null>(null);
   const [loading, setLoading] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -54,17 +55,46 @@ export const LiveMapPage: React.FC = () => {
     return () => setHeaderLeft(null);
   }, [setHeaderLeft]);
 
+  const applyMaps = useCallback((list: ISimMapInfo[]) => {
+    setMaps(list);
+    setMapId((prev) => prev && list.some((m) => m.mapId === prev) ? prev : list[0]?.mapId);
+  }, []);
+
+  const reloadMapsFromAcs = useCallback(async (initial = false) => {
+    setReloading(true);
+    try {
+      const result = await mapsApi.reloadMaps();
+      applyMaps(result.maps ?? []);
+      if (result.error) {
+        setError(result.error);
+        if (!initial) message.error(result.error);
+      } else {
+        setError(null);
+        if (!initial) message.success(`Loaded ${result.loaded} map(s) from ACS`);
+      }
+    } catch (err) {
+      const msg = getApiErrorMessage(err, 'Cannot reload maps from ACS');
+      setError(msg);
+      if (!initial) message.error(msg);
+    } finally {
+      setReloading(false);
+    }
+  }, [applyMaps]);
+
   const loadMaps = useCallback(async () => {
     try {
       const list = await mapsApi.fetchMaps();
-      setMaps(list);
-      setMapId((prev) => prev && list.some((m) => m.mapId === prev) ? prev : list[0]?.mapId);
+      applyMaps(list);
+      if (list.length === 0) {
+        // Backend có thể chưa load map lúc start hoặc ACS URL vừa đổi → thử reload một lần.
+        await reloadMapsFromAcs(true);
+      }
     } catch (err) {
       const msg = getApiErrorMessage(err, 'Cannot load maps');
       setError(msg);
       message.error(msg);
     }
-  }, []);
+  }, [applyMaps, reloadMapsFromAcs]);
 
   useEffect(() => { void loadMaps(); }, [loadMaps]);
 
@@ -157,7 +187,7 @@ export const LiveMapPage: React.FC = () => {
               onChange={setMapId}
               options={maps.map((m) => ({ value: m.mapId, label: `${m.mapName || m.mapId} (${m.mapId}) · ${m.nodeCount} nodes` }))}
             />
-            <Button icon={<ReloadOutlined />} onClick={() => void loadMaps()} loading={loading}>Reload maps</Button>
+            <Button icon={<ReloadOutlined />} onClick={() => void reloadMapsFromAcs()} loading={reloading}>Reload maps</Button>
             {mapId && <Button onClick={() => void loadGraph(mapId)} loading={loading}>Reload graph</Button>}
             <StatusBadge variant="info" text={`${mapAgvs.length} AGV(s) on map`} dot={false} />
           </Flex>
@@ -179,16 +209,21 @@ export const LiveMapPage: React.FC = () => {
       </SectionCard>
 
       {error && (
-        <Flex align="center" gap={8}>
+        <Flex align="center" gap={8} wrap>
           <StatusBadge variant="error" text="Error" dot={false} />
           <Text type="danger" style={{ fontSize: 12 }}>{error}</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>Check Settings → ACS API URL, then click Reload maps.</Text>
         </Flex>
       )}
 
       {loading && !graph ? (
         <Flex align="center" justify="center" style={{ minHeight: 320 }}><Spin /></Flex>
       ) : !graph || graph.nodes.length === 0 ? (
-        <SectionCard><Empty description={maps.length === 0 ? 'No map graph loaded from ACS yet' : 'Map has no nodes'} /></SectionCard>
+        <SectionCard>
+          <Empty description={maps.length === 0
+            ? 'No map graph loaded from ACS yet — check ACS API URL in Settings, then Reload maps'
+            : 'Map has no nodes'} />
+        </SectionCard>
       ) : (
         <Flex gap={12} wrap>
           <SectionCard

@@ -479,16 +479,7 @@ public class SimulatorService
 
     public void SetMapGraph(SimMapGraph? graph)
     {
-        lock (_mapGraphLock)
-        {
-            _knownMapGraphs.Clear();
-            _primaryMapGraph = graph;
-            if (graph != null && !string.IsNullOrWhiteSpace(graph.MapId)) _knownMapGraphs[graph.MapId] = graph;
-        }
-
-        foreach (var agv in _fleet.Values) agv.SetMapGraph(graph);
-
-        if (graph != null) _logger.LogInformation("Loaded primary map {MapId}", graph.MapId);
+        ReplaceMapGraphs(graph == null ? [] : [graph]);
     }
 
     public void AddMapGraph(SimMapGraph graph)
@@ -504,6 +495,33 @@ public class SimulatorService
         foreach (var agv in _fleet.Values) agv.AddMapGraph(graph);
 
         _logger.LogInformation("Loaded map {MapId}", graph.MapId);
+    }
+
+    /// <summary>Thay toàn bộ map graph đã biết (reload) rồi cập nhật mọi AGV.</summary>
+    public void ReplaceMapGraphs(IEnumerable<SimMapGraph> graphs)
+    {
+        var list = graphs.Where(g => g != null && !string.IsNullOrWhiteSpace(g.MapId)).ToList();
+        SimMapGraph? primary;
+        lock (_mapGraphLock)
+        {
+            _knownMapGraphs.Clear();
+            foreach (var graph in list) _knownMapGraphs[graph.MapId] = graph;
+            _primaryMapGraph = list.FirstOrDefault();
+            primary = _primaryMapGraph;
+        }
+
+        foreach (var agv in _fleet.Values)
+        {
+            agv.SetMapGraph(primary);
+            foreach (var graph in list)
+            {
+                if (primary != null && string.Equals(graph.MapId, primary.MapId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                agv.AddMapGraph(graph);
+            }
+        }
+
+        if (primary != null) _logger.LogInformation("Loaded primary map {MapId} ({Count} maps total)", primary.MapId, list.Count);
     }
 
     public List<AgvSummaryDto> GetFleetSummary()

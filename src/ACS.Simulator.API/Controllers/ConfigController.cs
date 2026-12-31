@@ -10,11 +10,13 @@ public class ConfigController : ControllerBase
 {
     private readonly SimulatorConfig _config;
     private readonly SimulatorRuntimeConfigStore _runtimeConfigStore;
+    private readonly SimulatorMapGraphLoaderService _mapLoader;
 
-    public ConfigController(SimulatorConfig config, SimulatorRuntimeConfigStore runtimeConfigStore)
+    public ConfigController(SimulatorConfig config, SimulatorRuntimeConfigStore runtimeConfigStore, SimulatorMapGraphLoaderService mapLoader)
     {
         _config = config;
         _runtimeConfigStore = runtimeConfigStore;
+        _mapLoader = mapLoader;
     }
 
     [HttpGet]
@@ -59,6 +61,8 @@ public class ConfigController : ControllerBase
 
         _config.AcsApiBaseUrl = baseUrl;
         await _runtimeConfigStore.SaveAsync(_config, cancellationToken);
+        // Reload map nền theo URL mới; không chặn response nếu ACS chưa reachable.
+        _ = Task.Run(() => _mapLoader.ReloadAsync(CancellationToken.None));
         return Ok(new { message = "ACS API URL updated" });
     }
 }
