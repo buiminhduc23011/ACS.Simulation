@@ -51,11 +51,27 @@ export interface ISimAgv {
   lastNodeId?: string;
 }
 
+export interface ISimMapTrajectory {
+  degree: number;
+  knotVector: number[];
+  controlPoints: { x: number; y: number; weight?: number }[];
+}
+
+export interface ISimMapEdge {
+  id: number;
+  edgeId: string;
+  startNodeId: string;
+  endNodeId: string;
+  length?: number;
+  maxSpeed?: number;
+  trajectory?: ISimMapTrajectory | null;
+}
+
 export interface ISimMapGraph {
   mapId: string;
   mapName: string;
   nodes: ISimMapNode[];
-  edges: { id: number; edgeId: string; startNodeId: string; endNodeId: string; length?: number; maxSpeed?: number }[];
+  edges: ISimMapEdge[];
 }
 
 export interface IMotionConfig {

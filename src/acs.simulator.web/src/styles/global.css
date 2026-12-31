@@ -325,3 +325,12 @@ body,
 @media (max-width: 1000px) {
   .header-stat { display: none; }
 }
+
+/* Live Map legend */
+.map-legend-line { display: inline-block; width: 24px; height: 0; border-top: 2px solid var(--border-color); }
+.map-legend-line.trajectory { border-top: 2px dashed var(--info-color); }
+.map-legend-line.route { border-top: 3px dashed var(--primary-color); }
+.map-legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
+.map-legend-dot.success { background: var(--success-color); }
+.map-legend-dot.info { background: var(--info-color); }
+.map-legend-dot.error { background: var(--error-color); }
